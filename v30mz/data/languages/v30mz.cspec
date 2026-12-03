@@ -238,6 +238,36 @@
       <register name="DF"/>
     </unaffected>
   </prototype>
+  <!-- __lsic86_far: LSI C-86 far function (RETF, 4-byte return address). Identical register
+       allocation and preserved set to __lsic86, with stack arguments starting at offset 4
+       ([BP+6] after PUSH BP; MOV BP,SP). Applied only when every return is a plain RETF
+       and no incoming call is a near CALL. -->
+  <prototype name="__lsic86_far" extrapop="4" stackshift="4" strategy="register">
+    <input>
+      <pentry minsize="1" maxsize="2"><register name="AX"/></pentry>
+      <pentry minsize="1" maxsize="2"><register name="BX"/></pentry>
+      <pentry minsize="1" maxsize="2"><register name="CX"/></pentry>
+      <pentry minsize="1" maxsize="2"><register name="DX"/></pentry>
+      <pentry minsize="1" maxsize="500" align="2"><addr offset="4" space="stack"/></pentry>
+    </input>
+    <output>
+      <pentry minsize="1" maxsize="2"><register name="AX"/></pentry>
+      <pentry minsize="3" maxsize="4"><addr space="join" piece1="BX" piece2="AX"/></pentry>
+    </output>
+    <killedbycall>
+      <register name="AX"/>
+      <register name="BX"/>
+      <register name="ES"/>
+    </killedbycall>
+    <unaffected>
+      <register name="SP"/>
+      <register name="BP"/>
+      <register name="DS"/>
+      <register name="CS"/>
+      <register name="SS"/>
+      <register name="DF"/>
+    </unaffected>
+  </prototype>
   <!-- A direct register-copy leaf with a plain far return preserves the caller's BX.
        C1b applies this only when the entry, body and call form supply that proof. -->
   <prototype name="__lsic86_far_bx_preserved" extrapop="4" stackshift="4" strategy="register">

@@ -486,4 +486,125 @@ public class WSJumpTablesTest {
         f.addFlowRef(jne4.getAddress(), site4.getAddress(), RefType.CONDITIONAL_JUMP);
         assertNull(f.jt.invertedNullGuardTest(site4, "AX"));
     }
+
+    // --- CT1g-MUL (scaleStride) tests ---
+
+    @Test
+    public void scaleStrideHandlesMulImulAndShlAddCombinations() {
+        FakeProg f = new FakeProg();
+
+        // IMUL BX, AX, 0x6 -> stride 6
+        Instruction imul6 = f.addInsn(0x4000, 0x500, "IMUL BX,AX,0x6", null, null);
+        assertEquals(6, WSJumpTables.scaleStride(List.of(imul6), "BX"));
+
+        // 2-op IMUL BX, 0xA -> stride 10
+        Instruction imul10 = f.addInsn(0x4000, 0x504, "IMUL BX,0xA", null, null);
+        assertEquals(10, WSJumpTables.scaleStride(List.of(imul10), "BX"));
+
+        // MOV CX, 0x6; MUL CX; MOV BX, AX -> stride 6 (back is reversed)
+        Instruction m1 = f.addInsn(0x4000, 0x510, "MOV CX,0x6", null, null);
+        Instruction m2 = f.addInsn(0x4000, 0x513, "MUL CX", null, m1.getAddress());
+        Instruction m3 = f.addInsn(0x4000, 0x515, "MOV BX,AX", null, m2.getAddress());
+        assertEquals(6, WSJumpTables.scaleStride(List.of(m3, m2, m1), "BX"));
+
+        // 8-bit MOV CL, 0xA; MUL CL; MOV BX, AX -> stride 10
+        Instruction b1 = f.addInsn(0x4000, 0x520, "MOV CL,0xA", null, null);
+        Instruction b2 = f.addInsn(0x4000, 0x522, "MUL CL", null, b1.getAddress());
+        Instruction b3 = f.addInsn(0x4000, 0x524, "MOV BX,AX", null, b2.getAddress());
+        assertEquals(10, WSJumpTables.scaleStride(List.of(b3, b2, b1), "BX"));
+
+        // SHL+ADD x3: MOV DX, AX; SHL AX, 1; ADD AX, DX; MOV BX, AX
+        Instruction s1 = f.addInsn(0x4000, 0x530, "MOV DX,AX", null, null);
+        Instruction s2 = f.addInsn(0x4000, 0x532, "SHL AX,1", null, s1.getAddress());
+        Instruction s3 = f.addInsn(0x4000, 0x534, "ADD AX,DX", null, s2.getAddress());
+        Instruction s4 = f.addInsn(0x4000, 0x536, "MOV BX,AX", null, s3.getAddress());
+        assertEquals(3, WSJumpTables.scaleStride(List.of(s4, s3, s2, s1), "BX"));
+
+        // SHL+ADD x10: MOV DX, AX; SHL AX, 0x2; ADD AX, DX; SHL AX, 1; MOV BX, AX
+        Instruction t1 = f.addInsn(0x4000, 0x540, "MOV DX,AX", null, null);
+        Instruction t2 = f.addInsn(0x4000, 0x542, "SHL AX,0x2", null, t1.getAddress());
+        Instruction t3 = f.addInsn(0x4000, 0x545, "ADD AX,DX", null, t2.getAddress());
+        Instruction t4 = f.addInsn(0x4000, 0x547, "SHL AX,1", null, t3.getAddress());
+        Instruction t5 = f.addInsn(0x4000, 0x549, "MOV BX,AX", null, t4.getAddress());
+        assertEquals(10, WSJumpTables.scaleStride(List.of(t5, t4, t3, t2, t1), "BX"));
+
+        // SHL+ADD x12: SHL AX, 0x2; MOV DX, AX; SHL AX, 1; ADD AX, DX; MOV BX, AX
+        Instruction u1 = f.addInsn(0x4000, 0x550, "SHL AX,0x2", null, null);
+        Instruction u2 = f.addInsn(0x4000, 0x553, "MOV DX,AX", null, u1.getAddress());
+        Instruction u3 = f.addInsn(0x4000, 0x555, "SHL AX,1", null, u2.getAddress());
+        Instruction u4 = f.addInsn(0x4000, 0x557, "ADD AX,DX", null, u3.getAddress());
+        Instruction u5 = f.addInsn(0x4000, 0x559, "MOV BX,AX", null, u4.getAddress());
+        assertEquals(12, WSJumpTables.scaleStride(List.of(u5, u4, u3, u2, u1), "BX"));
+
+        // Negative: dynamic non-constant MUL CX -> 1
+        Instruction n1 = f.addInsn(0x4000, 0x560, "MOV CX,[0x0200]", null, null);
+        Instruction n2 = f.addInsn(0x4000, 0x564, "MUL CX", null, n1.getAddress());
+        Instruction n3 = f.addInsn(0x4000, 0x566, "MOV BX,AX", null, n2.getAddress());
+        assertEquals(1, WSJumpTables.scaleStride(List.of(n3, n2, n1), "BX"));
+
+        // Negative: stride > 64 (IMUL BX, AX, 0x42) -> 1
+        Instruction over = f.addInsn(0x4000, 0x570, "IMUL BX,AX,0x42", null, null);
+        assertEquals(1, WSJumpTables.scaleStride(List.of(over), "BX"));
+
+        // Negative: intervening CALL breaks slice -> 1
+        Instruction c1 = f.addInsn(0x4000, 0x580, "IMUL BX,AX,0x6", null, null);
+        Instruction c2 = f.addInsn(0x4000, 0x583, "CALL 0x0900", null, c1.getAddress());
+        assertEquals(1, WSJumpTables.scaleStride(List.of(c2, c1), "BX"));
+    }
+
+    // --- J1-PUSHRET tests ---
+
+    @Test
+    public void pushRetfMatchesDirectRegLoadedAndConstantEsAndRejectsInvalid() {
+        FakeProg f = new FakeProg();
+
+        // Positive 1: direct memory PUSH CS:[BX+0x1002]; PUSH CS:[BX+0x1000]; RETF
+        Instruction p1 = f.addInsn(0x4000, 0x600, "PUSH word ptr CS:[BX + 0x1002]", null, null);
+        Instruction p2 = f.addInsn(0x4000, 0x605, "PUSH word ptr CS:[BX + 0x1000]", null, p1.getAddress());
+        Instruction r1 = f.addInsn(0x4000, 0x60A, "RETF", null, p2.getAddress());
+        assertTrue(f.jt.pushRetfSite(r1));
+
+        // Positive 2: register-loaded MOV AX, CS:[BX+0x1002]; PUSH AX; MOV AX, CS:[BX+0x1000]; PUSH AX; RETF
+        Instruction l1 = f.addInsn(0x4000, 0x620, "MOV AX,word ptr CS:[BX + 0x1002]", null, null);
+        Instruction l2 = f.addInsn(0x4000, 0x625, "PUSH AX", null, l1.getAddress());
+        Instruction l3 = f.addInsn(0x4000, 0x626, "MOV AX,word ptr CS:[BX + 0x1000]", null, l2.getAddress());
+        Instruction l4 = f.addInsn(0x4000, 0x62B, "PUSH AX", null, l3.getAddress());
+        Instruction r2 = f.addInsn(0x4000, 0x62C, "RETF", null, l4.getAddress());
+        assertTrue(f.jt.pushRetfSite(r2));
+
+        // Positive 3: constant ROM ES segment
+        Instruction e1 = f.addInsn(0x4000, 0x640, "MOV AX,0x5000", null, null);
+        Instruction e2 = f.addInsn(0x4000, 0x643, "MOV ES,AX", null, e1.getAddress());
+        Instruction e3 = f.addInsn(0x4000, 0x645, "PUSH word ptr ES:[SI + 0x2002]", null, e2.getAddress());
+        Instruction e4 = f.addInsn(0x4000, 0x64A, "PUSH word ptr ES:[SI + 0x2000]", null, e3.getAddress());
+        Instruction r3 = f.addInsn(0x4000, 0x64F, "RETF", null, e4.getAddress());
+        assertTrue(f.jt.pushRetfSite(r3));
+
+        // Negative 1: WRAM segment (ES = 0x0000)
+        Instruction w1 = f.addInsn(0x4000, 0x660, "MOV AX,0x0000", null, null);
+        Instruction w2 = f.addInsn(0x4000, 0x663, "MOV ES,AX", null, w1.getAddress());
+        Instruction w3 = f.addInsn(0x4000, 0x665, "PUSH word ptr ES:[SI + 0x2002]", null, w2.getAddress());
+        Instruction w4 = f.addInsn(0x4000, 0x66A, "PUSH word ptr ES:[SI + 0x2000]", null, w3.getAddress());
+        Instruction r4 = f.addInsn(0x4000, 0x66F, "RETF", null, w4.getAddress());
+        assertFalse("WRAM segment must be rejected", f.jt.pushRetfSite(r4));
+
+        // Negative 2: BP default segment (SS stack frame)
+        Instruction bp1 = f.addInsn(0x4000, 0x680, "PUSH word ptr [BP + 0x6]", null, null);
+        Instruction bp2 = f.addInsn(0x4000, 0x683, "PUSH word ptr [BP + 0x4]", null, bp1.getAddress());
+        Instruction r5 = f.addInsn(0x4000, 0x686, "RETF", null, bp2.getAddress());
+        assertFalse("BP stack frame must be rejected", f.jt.pushRetfSite(r5));
+
+        // Negative 3: non-adjacent displacements (+4 / +0)
+        Instruction na1 = f.addInsn(0x4000, 0x6A0, "PUSH word ptr CS:[BX + 0x1004]", null, null);
+        Instruction na2 = f.addInsn(0x4000, 0x6A5, "PUSH word ptr CS:[BX + 0x1000]", null, na1.getAddress());
+        Instruction r6 = f.addInsn(0x4000, 0x6AA, "RETF", null, na2.getAddress());
+        assertFalse("non-adjacent +4/+0 displacements must be rejected", f.jt.pushRetfSite(r6));
+
+        // Negative 4: intervening flow join before RETF
+        Instruction j1 = f.addInsn(0x4000, 0x6C0, "PUSH word ptr CS:[BX + 0x1002]", null, null);
+        Instruction j2 = f.addInsn(0x4000, 0x6C5, "PUSH word ptr CS:[BX + 0x1000]", null, j1.getAddress());
+        Instruction r7 = f.addInsn(0x4000, 0x6CA, "RETF", null, j2.getAddress());
+        f.addFlowRef(f.at(0x4000, 0x050), r7.getAddress(), RefType.UNCONDITIONAL_JUMP);
+        assertFalse("flow join at RETF must be rejected", f.jt.pushRetfSite(r7));
+    }
 }

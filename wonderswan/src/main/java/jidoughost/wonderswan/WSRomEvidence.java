@@ -120,8 +120,103 @@ public final class WSRomEvidence {
         emit.accept(String.format("{\"rule\":\"B2R\",\"starts\":%d,\"functions\":%d}", seeds.getNumAddresses(), created));
     }
 
-    /** Constant bank writes in an uninterrupted predecessor chain. Joins/calls invalidate the proof. */
+    private static final String[] REG8 = { "AL", "CL", "DL", "BL", "AH", "CH", "DH", "BH" };
+    private static final String[] REG16 = { "AX", "CX", "DX", "BX", "SP", "BP", "SI", "DI" };
+
+    private record BankSetter(int port, boolean wide16, String reg, Integer constantVal) { }
+
+    /** Track constant 8-bit/16-bit general register values across a join-free slice. */
+    private static final class ConstRegs {
+        final Map<String, Integer> r8 = new HashMap<>();
+        final Map<String, Integer> r16 = new HashMap<>();
+
+        Integer get8(String name) { return r8.get(name); }
+
+        Integer get16(String name) {
+            return switch (name) {
+                case "AX" -> combine(r8.get("AL"), r8.get("AH"));
+                case "BX" -> combine(r8.get("BL"), r8.get("BH"));
+                case "CX" -> combine(r8.get("CL"), r8.get("CH"));
+                case "DX" -> combine(r8.get("DL"), r8.get("DH"));
+                default -> r16.get(name);
+            };
+        }
+
+        private static Integer combine(Integer lo, Integer hi) {
+            return lo == null || hi == null ? null : (lo & 0xFF) | ((hi & 0xFF) << 8);
+        }
+
+        void set8(String name, Integer val) {
+            if (val == null) r8.remove(name);
+            else r8.put(name, val & 0xFF);
+        }
+
+        void set16(String name, Integer val) {
+            if ("SP".equals(name)) return;
+            switch (name) {
+                case "AX" -> { set8("AL", val == null ? null : val & 0xFF); set8("AH", val == null ? null : (val >>> 8) & 0xFF); }
+                case "BX" -> { set8("BL", val == null ? null : val & 0xFF); set8("BH", val == null ? null : (val >>> 8) & 0xFF); }
+                case "CX" -> { set8("CL", val == null ? null : val & 0xFF); set8("CH", val == null ? null : (val >>> 8) & 0xFF); }
+                case "DX" -> { set8("DL", val == null ? null : val & 0xFF); set8("DH", val == null ? null : (val >>> 8) & 0xFF); }
+                default -> { if (val == null) r16.remove(name); else r16.put(name, val & 0xFFFF); }
+            }
+        }
+
+        void invalidate(String name) {
+            switch (name) {
+                case "AX", "BX", "CX", "DX", "SI", "DI", "BP" -> set16(name, null);
+                case "AL", "AH", "BL", "BH", "CL", "CH", "DL", "DH" -> set8(name, null);
+                default -> { }
+            }
+        }
+
+        void clear() { r8.clear(); r16.clear(); }
+
+        /** Apply constant immediate moves, self-zero XOR/SUB, and reg-to-reg MOV. Returns true if handled. */
+        boolean applyConstOp(byte[] bytes) {
+            if (bytes == null || bytes.length == 0) return false;
+            int op = bytes[0] & 0xFF;
+            if (op >= 0xB0 && op <= 0xB7 && bytes.length == 2) {
+                set8(REG8[op - 0xB0], bytes[1] & 0xFF);
+                return true;
+            }
+            if (op >= 0xB8 && op <= 0xBF && bytes.length == 3) {
+                set16(REG16[op - 0xB8], (bytes[1] & 0xFF) | ((bytes[2] & 0xFF) << 8));
+                return true;
+            }
+            if (op == 0xC6 && bytes.length == 3 && ((bytes[1] & 0xF8) == 0xC0)) {
+                set8(REG8[bytes[1] & 7], bytes[2] & 0xFF);
+                return true;
+            }
+            if (op == 0xC7 && bytes.length == 4 && ((bytes[1] & 0xF8) == 0xC0)) {
+                set16(REG16[bytes[1] & 7], (bytes[2] & 0xFF) | ((bytes[3] & 0xFF) << 8));
+                return true;
+            }
+            if (bytes.length == 2 && (bytes[1] & 0xC0) == 0xC0) {
+                int reg = (bytes[1] >>> 3) & 7, rm = bytes[1] & 7;
+                if ((op == 0x30 || op == 0x32 || op == 0x28 || op == 0x2A) && reg == rm) {
+                    set8(REG8[rm], 0);
+                    return true;
+                }
+                if ((op == 0x31 || op == 0x33 || op == 0x29 || op == 0x2B) && reg == rm) {
+                    set16(REG16[rm], 0);
+                    return true;
+                }
+                if (op == 0x88) { set8(REG8[rm], get8(REG8[reg])); return true; }
+                if (op == 0x8A) { set8(REG8[reg], get8(REG8[rm])); return true; }
+                if (op == 0x89) { set16(REG16[rm], get16(REG16[reg])); return true; }
+                if (op == 0x8B) { set16(REG16[reg], get16(REG16[rm])); return true; }
+            }
+            return false;
+        }
+    }
+
+    /** Constant bank writes in an uninterrupted predecessor chain. Joins/unproven calls invalidate the proof. */
     public static Integer staticBank(Program p, Instruction site, long target) throws Exception {
+        return staticBank(p, site, target, WSRom.size(p));
+    }
+
+    static Integer staticBank(Program p, Instruction site, long target, long romSize) throws Exception {
         List<Instruction> chain = new ArrayList<>();
         Instruction i = site;
         for (int n = 0; n < 64; n++) {
@@ -130,50 +225,178 @@ public final class WSRomEvidence {
             for (Reference r : p.getReferenceManager().getReferencesTo(i.getAddress())) if (r.getReferenceType().isFlow() && !r.getReferenceType().isFallthrough()) { join = true; break; }
             if (join) break;
             Instruction prev = p.getListing().getInstructionBefore(i.getAddress());
-            if (prev == null || !i.getAddress().equals(prev.getFallThrough()) || prev.getFlowType().isCall() && !preservesBank(p, prev, target, new HashSet<>())) break;
+            if (prev == null || !i.getAddress().equals(prev.getFallThrough())) break;
+            if (prev.getFlowType().isCall()
+                    && !preservesBank(p, prev, target, new HashSet<>())
+                    && bankSetterHelper(p, prev, target) == null) break;
             i = prev;
         }
         Collections.reverse(chain);
-        Integer al = null, ah = null, dx = null, low = null, high = WSRom.size(p) > 0x1000000 ? null : 0;
+        ConstRegs regs = new ConstRegs();
+        Integer low = null, high = romSize > 0x1000000 ? null : 0;
         int port = target < 0x30000 ? 0xc2 : 0xc3, wide = target < 0x30000 ? 0xd2 : 0xd4;
         for (Instruction ins : chain) {
             byte[] bytes = ins.getBytes();
-            int op = bytes[0] & 255;
-            if (op == 0xb0 && bytes.length == 2) al = bytes[1] & 255;
-            else if (op == 0xb4 && bytes.length == 2) ah = bytes[1] & 255;
-            else if (op == 0xb8 && bytes.length == 3) { al = bytes[1] & 255; ah = bytes[2] & 255; }
-            else if (op == 0xba && bytes.length == 3) dx = (bytes[1] & 255) | ((bytes[2] & 255) << 8);
-            else if ((op == 0xe6 || op == 0xe7 || op == 0xee || op == 0xef)) {
-                Integer out = op == 0xe6 || op == 0xe7 ? Integer.valueOf(bytes[1] & 255) : dx;
+            int op = bytes.length > 0 ? (bytes[0] & 255) : -1;
+            if (regs.applyConstOp(bytes)) {
+                continue;
+            }
+            if (op == 0xe6 || op == 0xe7 || op == 0xee || op == 0xef) {
+                Integer out = op == 0xe6 || op == 0xe7 ? Integer.valueOf(bytes[1] & 255) : regs.get16("DX");
                 if (out == null) {
                     // An unknown port can change either bank register; later known writes
                     // may establish a new proof, but the old bank is no longer justified.
                     low = null;
-                    high = WSRom.size(p) > 0x1000000 ? null : 0;
+                    high = romSize > 0x1000000 ? null : 0;
                 } else {
                     out &= 255;
-                    if (out == port || out == wide) low = al;
-                    if (out == wide && (op == 0xe7 || op == 0xef)) high = ah;
-                    if (out == wide + 1) high = al;
+                    if (out == port || out == wide) low = regs.get8("AL");
+                    if (out == wide && (op == 0xe7 || op == 0xef)) high = regs.get8("AH");
+                    if (out == wide + 1) high = regs.get8("AL");
                 }
-            } else {
-                if (ins.getFlowType().isCall()) { al = null; ah = null; dx = null; }
-                for (Object result : ins.getResultObjects()) if (result instanceof Register r) {
-                    switch (r.getName().toUpperCase(Locale.ROOT)) {
-                        case "AX" -> { al = null; ah = null; }
-                        case "AL" -> al = null;
-                        case "AH" -> ah = null;
-                        case "DX", "DL", "DH" -> dx = null;
-                        default -> { }
+            } else if (ins.getFlowType().isCall()) {
+                BankSetter setter = bankSetterHelper(p, ins, target);
+                if (setter != null) {
+                    Integer val = setter.constantVal() != null ? setter.constantVal()
+                        : setter.wide16() ? regs.get16(setter.reg()) : regs.get8(setter.reg());
+                    if (setter.port() == port || setter.port() == wide) {
+                        low = val == null ? null : (val & 0xFF);
                     }
+                    if (setter.port() == wide && setter.wide16()) {
+                        high = val == null ? null : ((val >>> 8) & 0xFF);
+                    }
+                }
+                regs.clear();
+            } else {
+                for (Object result : ins.getResultObjects()) if (result instanceof Register r) {
+                    regs.invalidate(r.getName().toUpperCase(Locale.ROOT));
                 }
             }
         }
         if (low == null || high == null) return null;
-        long size = WSRom.size(p);
         int raw = low | (high << 8);
-        long file = WSHardware.fileOffset(WSHardware.bankToRom(raw, WSHardware.effectiveSize(size)), size);
-        return file < 0 ? null : WSRomWindows.bank(file, size);
+        long file = WSHardware.fileOffset(WSHardware.bankToRom(raw, WSHardware.effectiveSize(romSize)), romSize);
+        return file < 0 ? null : WSRomWindows.bank(file, romSize);
+    }
+
+    /** B3h: prove a small single-block leaf bank-setter helper (<= 64 B, plain RET/RETF, zero memory
+     *  stores, exactly one constant-port OUT to 0xC2/0xC3/0xD2/0xD4 driven by an unmodified entry register). */
+    private static BankSetter bankSetterHelper(Program p, Instruction call, long target) throws Exception {
+        if (call.getFlowType().isComputed() || call.getFlows().length != 1) return null;
+        Function f = p.getFunctionManager().getFunctionAt(call.getFlows()[0]);
+        if (f == null || f.isExternal() || f.isThunk() || f.getBody().getNumAddresses() > 64) return null;
+        int port = target < 0x30000 ? 0xc2 : 0xc3, wide = target < 0x30000 ? 0xd2 : 0xd4;
+        AddressSet undecoded = new AddressSet(f.getBody());
+        Address expected = f.getEntryPoint();
+        ConstRegs consts = new ConstRegs();
+        Map<String, String> sym8 = new HashMap<>();
+        Map<String, String> sym16 = new HashMap<>();
+        for (String r : REG8) sym8.put(r, r);
+        for (String r : REG16) if (!"SP".equals(r)) sym16.put(r, r);
+        BankSetter found = null;
+        boolean sawRet = false;
+        for (Instruction ins : p.getListing().getInstructions(f.getBody(), true)) {
+            if (sawRet || expected == null || !ins.getAddress().equals(expected)) return null;
+            undecoded.delete(ins.getMinAddress(), ins.getMaxAddress());
+            if (ins.getFlowType().isJump() || ins.getFlowType().isConditional() || ins.getFlowType().isCall()) return null;
+            String mn = ins.getMnemonicString().toUpperCase(Locale.ROOT);
+            if (mn.startsWith("INT") || mn.equals("HLT") || mn.startsWith("PUSH") || mn.startsWith("POP")
+                    || mn.startsWith("STOS") || mn.startsWith("MOVS")) return null;
+            byte[] bytes = ins.getBytes();
+            int op = bytes.length > 0 ? (bytes[0] & 0xFF) : -1;
+            if (mn.equals("RET") || mn.equals("RETF")) {
+                if (ins.getNumOperands() != 0 || bytes.length != 1 || (op != 0xC3 && op != 0xCB)) return null;
+                sawRet = true;
+                expected = null;
+                continue;
+            }
+            if (ins.getFlowType().isTerminal()) return null;
+            // Zero memory stores guardrail
+            ghidra.program.model.pcode.PcodeOp[] pcode = ins.getPcode();
+            if (pcode != null) {
+                for (ghidra.program.model.pcode.PcodeOp po : pcode) {
+                    if (po.getOpcode() == ghidra.program.model.pcode.PcodeOp.STORE) {
+                        var io = p.getAddressFactory().getAddressSpace("io");
+                        if (io == null || !po.getInput(0).isConstant() || (int) po.getInput(0).getOffset() != io.getSpaceID()) {
+                            return null;
+                        }
+                    }
+                }
+            }
+            if (op == 0xe6 || op == 0xe7 || op == 0xee || op == 0xef) {
+                if (found != null) return null;
+                Integer out = (op == 0xe6 || op == 0xe7) ? Integer.valueOf(bytes[1] & 0xFF) : consts.get16("DX");
+                if (out == null) return null;
+                out &= 0xFF;
+                if (out != port && out != wide) return null;
+                boolean wide16 = (op == 0xe7 || op == 0xef);
+                if (wide16) {
+                    if (out != wide) return null;
+                    Integer cval = consts.get16("AX");
+                    String sval = sym16.get("AX");
+                    if (cval == null && sval == null) return null;
+                    found = new BankSetter(out, true, sval, cval);
+                } else {
+                    Integer cval = consts.get8("AL");
+                    String sval = sym8.get("AL");
+                    if (cval == null && sval == null) return null;
+                    found = new BankSetter(out, false, sval, cval);
+                }
+            } else if (bytes.length == 2 && (bytes[1] & 0xC0) == 0xC0 && (op == 0x88 || op == 0x8A || op == 0x89 || op == 0x8B)) {
+                int reg = (bytes[1] >>> 3) & 7, rm = bytes[1] & 7;
+                if (op == 0x88 || op == 0x8A) {
+                    String dst = op == 0x88 ? REG8[rm] : REG8[reg];
+                    String src = op == 0x88 ? REG8[reg] : REG8[rm];
+                    consts.set8(dst, consts.get8(src));
+                    String sv = sym8.get(src);
+                    if (sv == null) sym8.remove(dst); else sym8.put(dst, sv);
+                    invalidateSym16For8(sym16, dst);
+                } else {
+                    String dst = op == 0x89 ? REG16[rm] : REG16[reg];
+                    String src = op == 0x89 ? REG16[reg] : REG16[rm];
+                    if ("SP".equals(dst) || "SP".equals(src)) return null;
+                    consts.set16(dst, consts.get16(src));
+                    String sv = sym16.get(src);
+                    if (sv == null) sym16.remove(dst); else sym16.put(dst, sv);
+                    invalidateSym8For16(sym8, dst);
+                }
+            } else if (consts.applyConstOp(bytes)) {
+                // Constant write overwrites any entry-register provenance of the written register
+                if (op >= 0xB0 && op <= 0xB7) { sym8.remove(REG8[op - 0xB0]); invalidateSym16For8(sym16, REG8[op - 0xB0]); }
+                else if (op >= 0xB8 && op <= 0xBF) { sym16.remove(REG16[op - 0xB8]); invalidateSym8For16(sym8, REG16[op - 0xB8]); }
+                else if (op == 0xC6) { sym8.remove(REG8[bytes[1] & 7]); invalidateSym16For8(sym16, REG8[bytes[1] & 7]); }
+                else if (op == 0xC7) { sym16.remove(REG16[bytes[1] & 7]); invalidateSym8For16(sym8, REG16[bytes[1] & 7]); }
+                else if (op == 0x30 || op == 0x32 || op == 0x28 || op == 0x2A) { sym8.remove(REG8[bytes[1] & 7]); invalidateSym16For8(sym16, REG8[bytes[1] & 7]); }
+                else if (op == 0x31 || op == 0x33 || op == 0x29 || op == 0x2B) { sym16.remove(REG16[bytes[1] & 7]); invalidateSym8For16(sym8, REG16[bytes[1] & 7]); }
+            } else {
+                // Reject memory destination operands when p-code is absent
+                if (ins.getNumOperands() > 0 && ins.getDefaultOperandRepresentation(0).contains("[")
+                        && !mn.equals("CMP") && !mn.equals("TEST")) return null;
+                for (Object result : ins.getResultObjects()) if (result instanceof Register r) {
+                    String rn = r.getName().toUpperCase(Locale.ROOT);
+                    consts.invalidate(rn);
+                    sym8.remove(rn);
+                    sym16.remove(rn);
+                    invalidateSym16For8(sym16, rn);
+                    invalidateSym8For16(sym8, rn);
+                }
+            }
+            expected = ins.getFallThrough();
+        }
+        return sawRet && undecoded.isEmpty() ? found : null;
+    }
+
+    private static void invalidateSym16For8(Map<String, String> sym16, String r8) {
+        if (r8.length() == 2 && (r8.charAt(1) == 'L' || r8.charAt(1) == 'H')) {
+            sym16.remove(r8.charAt(0) + "X");
+        }
+    }
+
+    private static void invalidateSym8For16(Map<String, String> sym8, String r16) {
+        if (r16.length() == 2 && r16.charAt(1) == 'X') {
+            sym8.remove(r16.charAt(0) + "L");
+            sym8.remove(r16.charAt(0) + "H");
+        }
     }
 
     /** An automatic function in an uninitialized CPU window has no instruction image. Preserve

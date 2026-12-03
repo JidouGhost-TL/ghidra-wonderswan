@@ -120,6 +120,10 @@ public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
                     if (cp != null) rule("F1-F4", s, program, log, failed, () -> cp.apply());
                     // G1/U1 only once the reference-driven rules are stable: a gap they explain is not "unreferenced"
                     if (gc != null && program.getListing().getNumInstructions() == before) rule("G1/U1", s, program, log, failed, () -> gc.apply());
+                    if (program.getListing().getNumInstructions() > before) {
+                        rule("B3", s, program, log, failed, () -> s.resolveWindowFlows());
+                        rule("C0", s, program, log, failed, () -> WSCodeContext.seedRomDefaults(program));
+                    }
                     if (program.getListing().getNumInstructions() == before) break;
                 }
                 j3fresh[0] = 0;
@@ -129,6 +133,8 @@ public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
                     j3fresh[0] = r.fresh();
                 });
                 if (j3fresh[0] == 0) break;
+                rule("B3", s, program, log, failed, () -> s.resolveWindowFlows());
+                rule("C0", s, program, log, failed, () -> WSCodeContext.seedRomDefaults(program));
             }
             if (j != null) rule("J1r", s, program, log, failed, () -> j.restoreClearedSites(monitor));
             if (j != null) rule("J1l-finish", s, program, log, failed, () -> j.finish());
@@ -177,6 +183,7 @@ public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
                 v.apply();
                 parts.add(v.summary());
             });
+            rule("IO-EQUATE", s, program, log, failed, () -> parts.add(WSPortAccess.applyPortEquates(program, line -> s.emit("%s", line), monitor)));
             String sum = NAME + ": " + s.summary() + (parts.isEmpty() ? "" : ", " + String.join(", ", parts))
                 + (failed.isEmpty() ? "" : "; RULES FAILED: " + failed);
             log.appendMsg(sum);
@@ -315,9 +322,10 @@ public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
         if (def == null) return "C1 no default convention";
         WSCompilerRules k = WSCompilerRules.measure(program);
         boolean lsi = k.lsi() && program.getCompilerSpec().getCallingConvention("__lsic86") != null;
+        boolean lsiFar = lsi && program.getCompilerSpec().getCallingConvention("__lsic86_far") != null;
         String cc = lsi ? "__lsic86" : def.getName();
         emit.accept(String.format("{\"rule\":\"K1\",\"family\":\"%s\",\"evidence\":\"%s\"}", lsi ? "LSI C-86" : "default", k.evidence()));
-        int set = 0, kept = 0, specialized = 0;
+        int set = 0, setFar = 0, kept = 0, specialized = 0;
         for (Function f : program.getFunctionManager().getFunctions(true)) {
             SourceType src = f.getSignatureSource();
             if (src == SourceType.USER_DEFINED || src == SourceType.IMPORTED) { kept++; continue; }
@@ -325,9 +333,14 @@ public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
             if (WSCallLocks.reconcileConvention(f, cc, emit)) { specialized++; continue; }
             if (WSAsmAxLiveThrough.reconcileConvention(f, cc, emit)) { specialized++; continue; }
             if (WSAsmBxLiveThrough.reconcileConvention(f, cc, emit)) { specialized++; continue; }
-            if (!cc.equals(f.getCallingConventionName())) { f.setCallingConvention(cc); set++; }
+            String targetCc = lsiFar && WSCompilerRules.isPureFarLsiFunction(program, f) ? "__lsic86_far" : cc;
+            if (!targetCc.equals(f.getCallingConventionName())) {
+                f.setCallingConvention(targetCc);
+                set++;
+                if ("__lsic86_far".equals(targetCc)) setFar++;
+            }
         }
-        emit.accept(String.format("{\"rule\":\"C1\",\"convention\":\"%s\",\"set\":%d,\"kept_user_or_imported\":%d,\"specialized\":%d}", cc, set, kept, specialized));
-        return "C1 " + cc + " set on " + set + " functions (kept " + kept + ")";
+        emit.accept(String.format("{\"rule\":\"C1\",\"convention\":\"%s\",\"set\":%d,\"set_far\":%d,\"kept_user_or_imported\":%d,\"specialized\":%d}", cc, set, setFar, kept, specialized));
+        return "C1 " + cc + " set on " + set + " functions" + (setFar > 0 ? " (" + setFar + " __lsic86_far)" : "") + " (kept " + kept + ")";
     }
 }
