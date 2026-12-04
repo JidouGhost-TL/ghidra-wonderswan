@@ -607,4 +607,57 @@ public class WSJumpTablesTest {
         f.addFlowRef(f.at(0x4000, 0x050), r7.getAddress(), RefType.UNCONDITIONAL_JUMP);
         assertFalse("flow join at RETF must be rejected", f.jt.pushRetfSite(r7));
     }
+
+    // --- J1w strided table typing tests (CT1g-MUL) ---
+
+    @Test
+    public void j1wTypesOnlyPointerSliceOnStridedTablesAndHandlesOddStrides() throws Exception {
+        FakeProg f = new FakeProg();
+        Address site = f.at(0x4000, 0x0100);
+        List<String> typed = new ArrayList<>();
+        WSJumpTables.WordTyper recorder = (prog, start, words, s, em) -> {
+            typed.add(start + ":" + words);
+            return true;
+        };
+
+        // 1. Packed near table (stride == width == 2, 3 slots): single contiguous 3-word range
+        WSJumpTables.Rec packed = new WSJumpTables.Rec();
+        packed.table = 0x1000;
+        packed.width = 2;
+        packed.stride = 2;
+        packed.slots = 3;
+        typed.clear();
+        assertEquals(3, f.jt.typeTableWords(0x4000, 0x4000, site, packed, recorder));
+        assertEquals(List.of("4000:1000:3"), typed);
+
+        // 2. Strided even struct table (stride == 6, width == 2, 3 slots): only 2-byte pointer per record
+        WSJumpTables.Rec stridedEven = new WSJumpTables.Rec();
+        stridedEven.table = 0x1000;
+        stridedEven.width = 2;
+        stridedEven.stride = 6;
+        stridedEven.slots = 3;
+        typed.clear();
+        assertEquals(3, f.jt.typeTableWords(0x4000, 0x4000, site, stridedEven, recorder));
+        assertEquals(List.of("4000:1000:1", "4000:1006:1", "4000:100c:1"), typed);
+
+        // 3. Strided odd struct table (stride == 5, width == 2, 3 slots): no truncation or odd misalignment
+        WSJumpTables.Rec stridedOdd = new WSJumpTables.Rec();
+        stridedOdd.table = 0x1000;
+        stridedOdd.width = 2;
+        stridedOdd.stride = 5;
+        stridedOdd.slots = 3;
+        typed.clear();
+        assertEquals(3, f.jt.typeTableWords(0x4000, 0x4000, site, stridedOdd, recorder));
+        assertEquals(List.of("4000:1000:1", "4000:1005:1", "4000:100a:1"), typed);
+
+        // 4. Strided far-pointer struct table (stride == 10, width == 4, 2 slots): only 4-byte far pointer per record
+        WSJumpTables.Rec stridedFar = new WSJumpTables.Rec();
+        stridedFar.table = 0x2000;
+        stridedFar.width = 4;
+        stridedFar.stride = 10;
+        stridedFar.slots = 2;
+        typed.clear();
+        assertEquals(2, f.jt.typeTableWords(0x4000, 0x4000, site, stridedFar, recorder));
+        assertEquals(List.of("4000:2000:2", "4000:200a:2"), typed);
+    }
 }

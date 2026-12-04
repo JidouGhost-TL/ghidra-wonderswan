@@ -966,19 +966,8 @@ public final class WSJumpTables {
             listing.getInstructionAt(ins.getAddress()).setFallThrough(r.returnEnd);
             emit.accept(String.format("{\"rule\":\"J1x\",\"site\":\"%s\",\"continuation\":\"%s\",\"outcome\":\"PUSHED_NEAR_CALL\"}", ins.getAddress(), r.returnEnd));
         }
-        int dataSlots = 0;
         int tseg = r.tableSeg >= 0 ? r.tableSeg : cs;
-        if (r.maskOffsets == null) {
-            Address tbl = tableAddr(tseg, r.table, cs);
-            if (r.slots > 0 && tbl != null && WSInlineTables.words(p, tbl, ((r.slots - 1) * r.stride + r.width) / 2, ins.getAddress(), emit)) dataSlots = r.slots;
-        } else {
-            int scanned = 0;
-            for (int offset : r.maskOffsets) {
-                if (scanned++ >= r.slots) break;
-                Address tbl = tableAddr(tseg, (r.table + offset) & 0xffff, cs);
-                if (tbl != null && WSInlineTables.words(p, tbl, r.width / 2, ins.getAddress(), emit)) dataSlots++;
-            }
-        }
+        int dataSlots = typeTableWords(tseg, cs, ins.getAddress(), r, WSInlineTables::words);
         if (dataSlots > 0)
             emit.accept(String.format("{\"rule\":\"J1w\",\"site\":\"%s\",\"outcome\":\"TABLE_WORDS\",\"slots\":%d}", ins.getAddress(), dataSlots));
         // CT1c: slots after the observed span are H2 hypotheses: tagged on the slot, never decoded
@@ -1005,6 +994,38 @@ public final class WSJumpTables {
             r.baseVia.replace("\"", "'"), r.width, r.ct1 == null ? "-" : r.ct1.replace("\"", "'"),
             missing.isEmpty() ? "[]" : "[\"" + String.join("\",\"", missing) + "\"]"));
         return true;
+    }
+
+    @FunctionalInterface
+    interface WordTyper {
+        boolean apply(Program p, Address start, int words, Address site, Consumer<String> emit) throws Exception;
+    }
+
+    /** J1w: type only the pointer slice of each slot; when {@code r.stride > r.width} (e.g. CT1g-MUL
+     *  struct records), leave intervening non-pointer record fields untouched and avoid odd-stride misalignment. */
+    int typeTableWords(int tseg, int cs, Address site, Rec r, WordTyper typer) throws Exception {
+        int dataSlots = 0;
+        if (r.maskOffsets == null) {
+            if (r.slots > 0) {
+                if (r.stride > r.width) {
+                    for (int i = 0; i < r.slots; i++) {
+                        Address slot = tableAddr(tseg, (r.table + i * r.stride) & 0xffff, cs);
+                        if (slot != null && typer.apply(p, slot, r.width / 2, site, emit)) dataSlots++;
+                    }
+                } else {
+                    Address tbl = tableAddr(tseg, r.table, cs);
+                    if (tbl != null && typer.apply(p, tbl, ((r.slots - 1) * r.stride + r.width) / 2, site, emit)) dataSlots = r.slots;
+                }
+            }
+        } else {
+            int scanned = 0;
+            for (int offset : r.maskOffsets) {
+                if (scanned++ >= r.slots) break;
+                Address tbl = tableAddr(tseg, (r.table + offset) & 0xffff, cs);
+                if (tbl != null && typer.apply(p, tbl, r.width / 2, site, emit)) dataSlots++;
+            }
+        }
+        return dataSlots;
     }
 
     /** CT1a: the CS a target runs with: its slot's segment for a far table, else the site's CS. */

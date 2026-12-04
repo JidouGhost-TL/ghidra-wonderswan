@@ -262,6 +262,55 @@ public class WSPr2RulesTest {
         assertNull("flow join before CALLF must invalidate staticBank", WSRomEvidence.staticBank(p1.program, i3, rom0Target, romSize));
     }
 
+    @Test
+    public void staticBankHandles16BitOut0xC2AxForBothRom0AndRom1() throws Exception {
+        long romSize = 0x100000; // 1 MiB (16 banks, canonical 0xF0..0xFF)
+        long rom0Target = 0x21000;
+        long rom1Target = 0x31000;
+
+        // 1. Immediate OUT 0xC2, AX writes AL -> ROM0 (0xC2) and AH -> ROM1 (0xC3)
+        MockProg p1 = new MockProg();
+        Instruction a1 = p1.addInsn(0x4000, 0x100, "MOV AX,0x0705", new byte[] { (byte) 0xB8, 0x05, 0x07 }, null, p1.at(0x4000, 0x103), null);
+        Instruction a2 = p1.addInsn(0x4000, 0x103, "OUT 0xC2,AX", new byte[] { (byte) 0xE7, (byte) 0xC2 }, a1.getAddress(), p1.at(0x4000, 0x105), null);
+        Instruction callRom0 = p1.addInsn(0x4000, 0x105, "CALLF 2000:1000", new byte[] { (byte) 0x9A, 0x00, 0x10, 0x00, 0x20 }, a2.getAddress(), p1.at(0x4000, 0x10A), new Address[] { p1.at(0x2000, 0x1000) });
+        assertEquals("OUT 0xC2, AX must resolve ROM0 from AL", Integer.valueOf(0xF5), WSRomEvidence.staticBank(p1.program, callRom0, rom0Target, romSize));
+        assertEquals("OUT 0xC2, AX must resolve ROM1 from AH", Integer.valueOf(0xF7), WSRomEvidence.staticBank(p1.program, callRom0, rom1Target, romSize));
+
+        // 2. Indirect DX form: MOV DX, 0xC2; MOV AX, 0x0903; OUT DX, AX
+        MockProg p2 = new MockProg();
+        Instruction d1 = p2.addInsn(0x4000, 0x100, "MOV DX,0x00C2", new byte[] { (byte) 0xBA, (byte) 0xC2, 0x00 }, null, p2.at(0x4000, 0x103), null);
+        Instruction d2 = p2.addInsn(0x4000, 0x103, "MOV AX,0x0903", new byte[] { (byte) 0xB8, 0x03, 0x09 }, d1.getAddress(), p2.at(0x4000, 0x106), null);
+        Instruction d3 = p2.addInsn(0x4000, 0x106, "OUT DX,AX", new byte[] { (byte) 0xEF }, d2.getAddress(), p2.at(0x4000, 0x107), null);
+        Instruction callRom1 = p2.addInsn(0x4000, 0x107, "CALLF 3000:1000", new byte[] { (byte) 0x9A, 0x00, 0x10, 0x00, 0x30 }, d3.getAddress(), p2.at(0x4000, 0x10C), new Address[] { p2.at(0x3000, 0x1000) });
+        assertEquals("OUT DX, AX (DX=0xC2) must resolve ROM0 from AL", Integer.valueOf(0xF3), WSRomEvidence.staticBank(p2.program, callRom1, rom0Target, romSize));
+        assertEquals("OUT DX, AX (DX=0xC2) must resolve ROM1 from AH", Integer.valueOf(0xF9), WSRomEvidence.staticBank(p2.program, callRom1, rom1Target, romSize));
+
+        // 3. B3h leaf helper executing OUT 0xC2, AX resolves both ROM0 and ROM1
+        MockProg p3 = new MockProg();
+        Address helper = p3.at(0x4000, 0x500);
+        p3.addInsn(0x4000, 0x500, "OUT 0xC2,AX", new byte[] { (byte) 0xE7, (byte) 0xC2 }, null, p3.at(0x4000, 0x502), null);
+        p3.addInsn(0x4000, 0x502, "RET", new byte[] { (byte) 0xC3 }, p3.at(0x4000, 0x500), null, null);
+        p3.addFunc(helper, p3.at(0x4000, 0x502));
+        Instruction h1 = p3.addInsn(0x4000, 0x100, "MOV AX,0x0604", new byte[] { (byte) 0xB8, 0x04, 0x06 }, null, p3.at(0x4000, 0x103), null);
+        Instruction h2 = p3.addInsn(0x4000, 0x103, "CALL 0x0500", new byte[] { (byte) 0xE8, (byte) 0xFA, 0x03 }, h1.getAddress(), p3.at(0x4000, 0x106), new Address[] { helper });
+        Instruction h3 = p3.addInsn(0x4000, 0x106, "CALLF 3000:1000", new byte[] { (byte) 0x9A, 0x00, 0x10, 0x00, 0x30 }, h2.getAddress(), p3.at(0x4000, 0x10B), new Address[] { p3.at(0x3000, 0x1000) });
+        assertEquals("B3h OUT 0xC2, AX helper must resolve ROM0 from AL", Integer.valueOf(0xF4), WSRomEvidence.staticBank(p3.program, h3, rom0Target, romSize));
+        assertEquals("B3h OUT 0xC2, AX helper must resolve ROM1 from AH", Integer.valueOf(0xF6), WSRomEvidence.staticBank(p3.program, h3, rom1Target, romSize));
+
+        // 4. Negative: callee executing OUT 0xC2, AX does NOT preserve ROM1 (0xC3)
+        MockProg p4 = new MockProg();
+        Address clobber = p4.at(0x4000, 0x500);
+        p4.addInsn(0x4000, 0x500, "IN AL,0xB5", new byte[] { (byte) 0xE4, (byte) 0xB5 }, null, p4.at(0x4000, 0x502), null);
+        p4.addInsn(0x4000, 0x502, "OUT 0xC2,AX", new byte[] { (byte) 0xE7, (byte) 0xC2 }, p4.at(0x4000, 0x500), p4.at(0x4000, 0x504), null);
+        p4.addInsn(0x4000, 0x504, "RET", new byte[] { (byte) 0xC3 }, p4.at(0x4000, 0x502), null, null);
+        p4.addFunc(clobber, p4.at(0x4000, 0x504));
+        Instruction c1 = p4.addInsn(0x4000, 0x100, "MOV AL,0x02", new byte[] { (byte) 0xB0, 0x02 }, null, p4.at(0x4000, 0x102), null);
+        Instruction c2 = p4.addInsn(0x4000, 0x102, "OUT 0xC3,AL", new byte[] { (byte) 0xE6, (byte) 0xC3 }, c1.getAddress(), p4.at(0x4000, 0x104), null);
+        Instruction c3 = p4.addInsn(0x4000, 0x104, "CALL 0x0500", new byte[] { (byte) 0xE8, (byte) 0xF9, 0x03 }, c2.getAddress(), p4.at(0x4000, 0x107), new Address[] { clobber });
+        Instruction c4 = p4.addInsn(0x4000, 0x107, "CALLF 3000:1000", new byte[] { (byte) 0x9A, 0x00, 0x10, 0x00, 0x30 }, c3.getAddress(), p4.at(0x4000, 0x10C), new Address[] { p4.at(0x3000, 0x1000) });
+        assertNull("callee executing OUT 0xC2, AX must not preserve ROM1", WSRomEvidence.staticBank(p4.program, c4, rom1Target, romSize));
+    }
+
     // --- P2-3: __lsic86_far selection & WSReturns WINDOW tests ---
 
     @Test

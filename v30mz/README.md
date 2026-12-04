@@ -153,8 +153,11 @@ The WonderSwan's 8-bit port decode is **not** masked here; that belongs to the p
   decompiler could also print one port read twice, as two dereferences of the same pointer, and
   delete a port read whose value is unused. A userop call is never duplicated or removed.
   Ghidra's x86 spec also uses userops (`in`, `out`) for its port instructions.
-- Cost: when DX holds a known constant (`MOV DX,0xc3; OUT DX,AL`), C shows `port_out8(0xc3, value)`
-  instead of the port's label.
+- Cost: when DX holds a known constant (`MOV DX,0xc3; OUT DX,AL`), the SLEIGH spec alone prints
+  `port_out8(0xc3, value)` instead of the port's label. The `wonderswan` module's `IO-EQUATE`
+  analyzer rule attaches hardware port equates (`BANK_ROM1`, `KEYPAD`, `DMA_*`, etc.) to constant
+  `MOV DX, imm` operands feeding `IN`/`OUT DX` in a join-free slice so both the listing and
+  decompiled `port_in*`/`port_out*` calls display the port name.
 - The cspec puts `io` in `<global>`. Without this, the decompiler ignores labels on io addresses
   (it prints `Io00a0` instead of the label). This follows Ghidra's Z80 spec.
 - A loader creates an `io` memory block (volatile, uninitialized) and puts labels and data types

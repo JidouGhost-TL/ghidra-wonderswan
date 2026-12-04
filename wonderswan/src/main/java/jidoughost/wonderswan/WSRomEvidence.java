@@ -250,8 +250,10 @@ public final class WSRomEvidence {
                     high = romSize > 0x1000000 ? null : 0;
                 } else {
                     out &= 255;
+                    boolean wide16 = (op == 0xe7 || op == 0xef);
                     if (out == port || out == wide) low = regs.get8("AL");
-                    if (out == wide && (op == 0xe7 || op == 0xef)) high = regs.get8("AH");
+                    if (wide16 && (((out + 1) & 255) == port || ((out + 1) & 255) == wide)) low = regs.get8("AH");
+                    if (out == wide && wide16) high = regs.get8("AH");
                     if (out == wide + 1) high = regs.get8("AL");
                 }
             } else if (ins.getFlowType().isCall()) {
@@ -328,15 +330,28 @@ public final class WSRomEvidence {
                 Integer out = (op == 0xe6 || op == 0xe7) ? Integer.valueOf(bytes[1] & 0xFF) : consts.get16("DX");
                 if (out == null) return null;
                 out &= 0xFF;
-                if (out != port && out != wide) return null;
                 boolean wide16 = (op == 0xe7 || op == 0xef);
                 if (wide16) {
-                    if (out != wide) return null;
-                    Integer cval = consts.get16("AX");
-                    String sval = sym16.get("AX");
-                    if (cval == null && sval == null) return null;
-                    found = new BankSetter(out, true, sval, cval);
+                    if (out == wide) {
+                        Integer cval = consts.get16("AX");
+                        String sval = sym16.get("AX");
+                        if (cval == null && sval == null) return null;
+                        found = new BankSetter(out, true, sval, cval);
+                    } else if (out == port) {
+                        Integer cval = consts.get8("AL");
+                        String sval = sym8.get("AL");
+                        if (cval == null && sval == null) return null;
+                        found = new BankSetter(port, false, sval, cval);
+                    } else if (((out + 1) & 0xFF) == port || ((out + 1) & 0xFF) == wide) {
+                        Integer cval = consts.get8("AH");
+                        String sval = sym8.get("AH");
+                        if (cval == null && sval == null) return null;
+                        found = new BankSetter((out + 1) & 0xFF, false, sval, cval);
+                    } else {
+                        return null;
+                    }
                 } else {
+                    if (out != port && out != wide) return null;
                     Integer cval = consts.get8("AL");
                     String sval = sym8.get("AL");
                     if (cval == null && sval == null) return null;
@@ -443,7 +458,9 @@ public final class WSRomEvidence {
                 byte[] raw = ins.getBytes();
                 if (raw.length != 2 || ((raw[0] & 255) != 0xe6 && (raw[0] & 255) != 0xe7)) return false;
                 int out = raw[1] & 255;
+                boolean wide16 = (raw[0] & 255) == 0xe7;
                 if (out == port || out == wide || out == wide + 1) return false;
+                if (wide16 && (((out + 1) & 255) == port || ((out + 1) & 255) == wide)) return false;
             }
             if (ins.getFlowType().isCall() && !preservesBank(p, ins, target, visited)) return false;
         }

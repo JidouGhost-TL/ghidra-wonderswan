@@ -74,7 +74,11 @@ seeds code discovery from what executed; see the evidence rules in
 [`wonderswan/README.md`](wonderswan/README.md). The extra time depends on the cartridge, the frame
 settings and the computer. It can be turned
 off, or pointed at a saved `WSEmulate` run, under Analysis Options → *WonderSwan Execution Evidence*
-(*Run WSMachine*, *Frames*, *Evidence directory*). A Mesen 2 recording of the cartridge can be
+(*Run WSMachine*, *Frames*, *Evidence directory*). When run without execution evidence (static-only
+mode), static-capable phase-2 rules — static bank resolution (`B3`/`B3-STATIC+`/`B3h`, including
+16-bit `OUT 0xC2, AX`), statically bounded jump tables (`J1`/`CT1g-MUL`/`J1-PUSHRET`), calling
+convention (`K1`/`C1`, including `__lsic86_far`), and `DX` hardware port equates (`IO-EQUATE`) —
+still run. A Mesen 2 recording of the cartridge can be
 merged in as well (*Mesen trace directory or CDL file*; see `wonderswan/README.md`).
 
 Run the emulator on an imported program (outputs coverage, traces, RAM, screenshots):
