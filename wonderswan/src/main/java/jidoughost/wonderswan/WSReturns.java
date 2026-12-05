@@ -28,7 +28,7 @@ public final class WSReturns {
         "SI", "DI", "BP", "ES", "CF", "ZF", "SF", "OF", "PF", "AF");
     private static final Set<String> SAVE_REGISTERS = Set.of("AX", "BX", "CX", "DX", "SI", "DI", "BP");
     private static final Set<String> FRAME_REGISTERS = Set.of("SP", "BP", "SS");
-    static final int WINDOW = 12, MAX_BODY = 4096, MAX_PATH = 400, MAX_WALK = MAX_BODY * 32;
+    static final int WINDOW = 32, MAX_BODY = 4096, MAX_PATH = 400, MAX_WALK = MAX_BODY * 32;
     final Program p;
     final Listing listing;
     final boolean selectableLinearRom;

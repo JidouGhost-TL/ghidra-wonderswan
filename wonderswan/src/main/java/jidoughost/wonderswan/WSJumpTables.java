@@ -429,11 +429,15 @@ public final class WSJumpTables {
         collectTableBases(monitor);
         for (Instruction ins : listing.getInstructions(true)) {
             monitor.checkCancelled();
-            if (!ins.getFlowType().isComputed()) continue;
             String mn = ins.getMnemonicString().toUpperCase();
-            // CT1a / CT1a-ES/DS: far call/jump through CS or a proven constant-ROM ES/DS operand is a table site
-            boolean isFar = mn.equals("CALLF") || mn.equals("JMPF");
-            if (!(mn.equals("JMP") || mn.equals("CALL") || isFar && farTableSite(ins))) continue;
+            // J1-PUSHRET: indexed PUSH [tbl+2]; PUSH [tbl]; RETF from constant ROM segment
+            boolean isPushRetf = mn.equals("RETF") && ins.getNumOperands() == 0 && pushRetfSite(ins);
+            if (!isPushRetf) {
+                if (!ins.getFlowType().isComputed()) continue;
+                // CT1a / CT1a-ES/DS: far call/jump through CS or a proven constant-ROM ES/DS operand is a table site
+                boolean isFar = mn.equals("CALLF") || mn.equals("JMPF");
+                if (!(mn.equals("JMP") || mn.equals("CALL") || isFar && farTableSite(ins))) continue;
+            }
             if (done.contains(ins.getAddress())) continue;
             seen.add(ins.getAddress());
             recs.put(ins, recover(ins));
@@ -771,7 +775,8 @@ public final class WSJumpTables {
     void handleUnresolved(Instruction ins, Rec r) throws Exception {
         Address site = ins.getAddress();
         if (ins.getMnemonicString().equalsIgnoreCase("CALLF")
-                || ins.getMnemonicString().equalsIgnoreCase("JMPF")) {   // CT1a: report only, never quarantine
+                || ins.getMnemonicString().equalsIgnoreCase("JMPF")
+                || ins.getMnemonicString().equalsIgnoreCase("RETF")) {   // CT1a / J1-PUSHRET: report only, never quarantine
             done.add(site);
             if (reported.add(site)) emitUnresolved(ins, r);
             return;
@@ -858,9 +863,11 @@ public final class WSJumpTables {
             r.targets.add(r.width == 4 ? space.getAddress((int) ((o >> 4) & 0xF000), (int) (o & 0xFFFF))
                 : seg(cs, (int) ((o - ((long) cs << 4)) & 0xFFFF)));
         }
-        // J1z: a CALL table publishes no switch override; each slot is its own call entry. A conflicted slot
+        // J1z: a CALL/PUSH-RETF table publishes no switch override; each slot is its own entry. A conflicted slot
         // stays unresolved (its preserved interpretation untouched) without withholding the other proven slots.
-        boolean callTable = ins.getMnemonicString().equalsIgnoreCase("CALL") || ins.getMnemonicString().equalsIgnoreCase("CALLF");
+        boolean isPushRetf = ins.getMnemonicString().equalsIgnoreCase("RETF");
+        boolean callTable = ins.getMnemonicString().equalsIgnoreCase("CALL")
+            || ins.getMnemonicString().equalsIgnoreCase("CALLF") || isPushRetf;
         List<Address> unresolvedTargets = new ArrayList<>();
         for (Address t : r.targets) {
             Instruction conflict = listing.getInstructionContaining(t);
@@ -924,7 +931,7 @@ public final class WSJumpTables {
             emit.accept(String.format("{\"rule\":\"J1z\",\"site\":\"%s\",\"outcome\":\"PARTIAL_CALL_TABLE\",\"published\":%d,\"unresolved\":[%s]}",
                 ins.getAddress(), kept.size(), String.join(",", open)));
         }
-        for (Address t : kept) ins.addMnemonicReference(t, isCall ? RefType.COMPUTED_CALL : RefType.COMPUTED_JUMP, SourceType.ANALYSIS);
+        for (Address t : kept) ins.addMnemonicReference(t, (isCall && !isPushRetf) ? RefType.COMPUTED_CALL : RefType.COMPUTED_JUMP, SourceType.ANALYSIS);
         r.targets = kept;
         keptTargets.addAll(kept);
         // J1g: computed-flow references another analysis guessed for this site (Ghidra's switch recovery reads
@@ -959,19 +966,8 @@ public final class WSJumpTables {
             listing.getInstructionAt(ins.getAddress()).setFallThrough(r.returnEnd);
             emit.accept(String.format("{\"rule\":\"J1x\",\"site\":\"%s\",\"continuation\":\"%s\",\"outcome\":\"PUSHED_NEAR_CALL\"}", ins.getAddress(), r.returnEnd));
         }
-        int dataSlots = 0;
         int tseg = r.tableSeg >= 0 ? r.tableSeg : cs;
-        if (r.maskOffsets == null) {
-            Address tbl = tableAddr(tseg, r.table, cs);
-            if (r.slots > 0 && tbl != null && WSInlineTables.words(p, tbl, ((r.slots - 1) * r.stride + r.width) / 2, ins.getAddress(), emit)) dataSlots = r.slots;
-        } else {
-            int scanned = 0;
-            for (int offset : r.maskOffsets) {
-                if (scanned++ >= r.slots) break;
-                Address tbl = tableAddr(tseg, (r.table + offset) & 0xffff, cs);
-                if (tbl != null && WSInlineTables.words(p, tbl, r.width / 2, ins.getAddress(), emit)) dataSlots++;
-            }
-        }
+        int dataSlots = typeTableWords(tseg, cs, ins.getAddress(), r, WSInlineTables::words);
         if (dataSlots > 0)
             emit.accept(String.format("{\"rule\":\"J1w\",\"site\":\"%s\",\"outcome\":\"TABLE_WORDS\",\"slots\":%d}", ins.getAddress(), dataSlots));
         // CT1c: slots after the observed span are H2 hypotheses: tagged on the slot, never decoded
@@ -998,6 +994,38 @@ public final class WSJumpTables {
             r.baseVia.replace("\"", "'"), r.width, r.ct1 == null ? "-" : r.ct1.replace("\"", "'"),
             missing.isEmpty() ? "[]" : "[\"" + String.join("\",\"", missing) + "\"]"));
         return true;
+    }
+
+    @FunctionalInterface
+    interface WordTyper {
+        boolean apply(Program p, Address start, int words, Address site, Consumer<String> emit) throws Exception;
+    }
+
+    /** J1w: type only the pointer slice of each slot; when {@code r.stride > r.width} (e.g. CT1g-MUL
+     *  struct records), leave intervening non-pointer record fields untouched and avoid odd-stride misalignment. */
+    int typeTableWords(int tseg, int cs, Address site, Rec r, WordTyper typer) throws Exception {
+        int dataSlots = 0;
+        if (r.maskOffsets == null) {
+            if (r.slots > 0) {
+                if (r.stride > r.width) {
+                    for (int i = 0; i < r.slots; i++) {
+                        Address slot = tableAddr(tseg, (r.table + i * r.stride) & 0xffff, cs);
+                        if (slot != null && typer.apply(p, slot, r.width / 2, site, emit)) dataSlots++;
+                    }
+                } else {
+                    Address tbl = tableAddr(tseg, r.table, cs);
+                    if (tbl != null && typer.apply(p, tbl, ((r.slots - 1) * r.stride + r.width) / 2, site, emit)) dataSlots = r.slots;
+                }
+            }
+        } else {
+            int scanned = 0;
+            for (int offset : r.maskOffsets) {
+                if (scanned++ >= r.slots) break;
+                Address tbl = tableAddr(tseg, (r.table + offset) & 0xffff, cs);
+                if (tbl != null && typer.apply(p, tbl, r.width / 2, site, emit)) dataSlots++;
+            }
+        }
+        return dataSlots;
     }
 
     /** CT1a: the CS a target runs with: its slot's segment for a far table, else the site's CS. */
@@ -1750,10 +1778,19 @@ public final class WSJumpTables {
         int cs = csOf(site.getAddress());
         r.tableSeg = cs;
         List<Instruction> back = predecessors(site, 16);
+        boolean pushRetf = site.getMnemonicString().equalsIgnoreCase("RETF");
         boolean far = site.getMnemonicString().equalsIgnoreCase("CALLF") || site.getMnemonicString().equalsIgnoreCase("JMPF");
-        if (far) { r.width = 4; r.stride = 4; }
+        if (far || pushRetf) { r.width = 4; r.stride = 4; }
         Matcher mm = (far ? FARMEM : MEM).matcher(site.toString());
-        if (far) {
+        if (pushRetf) {
+            PushRetfMatch pm = matchPushRetf(site, back, cs);
+            if (pm == null) return null;
+            r.shape = "PUSH_RETF"; r.idx = pm.baseReg(); r.disp = pm.offDisp();
+            r.tableSeg = pm.tableSeg(); r.tableSegReg = pm.tableSegReg();
+            r.ct1 = "J1-PUSHRET" + (pm.tableSegReg().equals("CS") ? "" : "-" + pm.tableSegReg() + " " + String.format("%04x", pm.tableSeg()));
+            back = predecessors(pm.earliestLoad(), 16);
+        }
+        else if (far) {
             String segPrefix = segmentPrefix(site);
             if (mm.find()) {
                 String baseReg = mm.group(1).toUpperCase();
@@ -1896,12 +1933,15 @@ public final class WSJumpTables {
         List<Instruction> idxBack = idxStart > 0 ? back.subList(idxStart, back.size()) : back;
         if (!r.baseAdds.isEmpty()) idxBack = withoutBaseAdds(idxBack, r);
         r.maskOffsets = maskValues(idxBack, ix, r);
-        if (r.width == 4) {
-            // CT1g: the index scale is the record stride; a scale above the slot width means records of several
-            // far pointers, of which this site reads one field (its offset is already in the base)
-            int sh = scaleShift(idxBack, ix);
-            if (sh <= 8 && (1 << sh) > r.width) {
-                r.stride = 1 << sh;
+        {
+            // CT1g / CT1g-MUL: the index scale is the record stride (power-of-two SHL/ADD up to 256 B for far tables,
+            // or constant MUL/IMUL/SHL+ADD up to 64 B for near/far tables); a scale above the slot width means
+            // records of several fields, of which this site reads one field (its offset is already in the base).
+            int stride = scaleStride(idxBack, ix);
+            boolean pow2 = stride > 0 && (stride & (stride - 1)) == 0;
+            int maxStride = (r.width == 4 && pow2) ? 256 : 64;
+            if (stride > r.width && stride <= maxStride) {
+                r.stride = stride;
                 r.ct1 = (r.ct1 == null ? "" : r.ct1 + "+") + "CT1g stride " + r.stride;
             }
         }
@@ -1940,7 +1980,7 @@ public final class WSJumpTables {
             // CT1f: all 64 slots of an unbounded index were plausible; scan on (up to 256) and keep the longer table
             // only if it then ends on a strong stop, as J1b requires; otherwise the 64-slot result stands (weak)
             resetScan(r); r.cap = 256; scanTable(cs, r);
-            if (!STRONG.contains(r.stop) && r.width == 2 && r.slots >= 2) ownCallTargetStop(cs, r);
+            if (!STRONG.contains(r.stop) && (r.width == 2 || r.width == 4) && r.slots >= 2) ownCallTargetStop(cs, r);
             if (STRONG.contains(r.stop)) r.ct1 = (r.ct1 == null ? "" : r.ct1 + "+") + "CT1f extended scan ended by " + r.stop + " at slot " + r.slots;
             else { resetScan(r); r.cap = 64; scanTable(cs, r); }
         }
@@ -1959,9 +1999,9 @@ public final class WSJumpTables {
                 scanTable(cs, r);
             }
         }
-        // J1j+ (OWN_CALL_TARGET): cycle-breaker for weak-stopped near tables where a tentative slot 0..m-1 directly
-        // calls a valid code entry at slot boundary table + stride*m (m >= 2).
-        if (!STRONG.contains(r.stop) && r.width == 2 && r.slots >= 2) {
+        // J1j+ / CT1a-J1jp (OWN_CALL_TARGET): cycle-breaker for weak-stopped near and far tables where a tentative
+        // slot 0..m-1 directly calls a valid code entry at slot boundary table + stride*m (m >= 2).
+        if (!STRONG.contains(r.stop) && (r.width == 2 || r.width == 4) && r.slots >= 2) {
             ownCallTargetStop(cs, r);
         }
         boolean strong = STRONG.contains(r.stop);
@@ -2050,20 +2090,20 @@ public final class WSJumpTables {
     }
 
     /**
-     * J1j+ (OWN_CALL_TARGET): cycle-breaker for weak-stopped near tables. If valid trial-decoded control flow inside
-     * a tentative slot k (0 <= k < m) directly CALLs or CALLFs the slot boundary table + stride*m (2 <= m <= r.slots),
-     * and that boundary decodes cleanly as a valid code entry (not offcut, not defined data), treat table + stride*m
-     * as a proven DIRECT_CALL_ENTRY strong stop and trim the table to m slots.
+     * J1j+ / CT1a-J1jp (OWN_CALL_TARGET): cycle-breaker for weak-stopped near and far tables. If valid trial-decoded
+     * control flow inside a tentative slot k (0 <= k < m) directly CALLs or CALLFs the slot boundary
+     * table + stride*m (2 <= m <= r.slots), and that boundary decodes cleanly as a valid code entry (not offcut,
+     * not defined data), treat table + stride*m as a proven DIRECT_CALL_ENTRY strong stop and trim the table to m slots.
      */
     void ownCallTargetStop(int cs, Rec r) {
-        if (tableStart == null || r.slots < 2) return;
+        if (tableStart == null || r.slots < 2 || r.targets.size() < 2) return;
         int tseg = r.tableSeg >= 0 ? r.tableSeg : cs;
         ghidra.app.util.PseudoDisassembler pd = new ghidra.app.util.PseudoDisassembler(p);
         ghidra.program.model.lang.Register csval = p.getProgramContext().getRegister("csval");
         Map<Long, Integer> candStops = new HashMap<>();
         for (int m = 2; m <= r.slots; m++) {
             Address ea = tableAddr(tseg, (r.table + r.stride * m) & 0xFFFF, cs);
-            if (ea == null || !validEntryCandidate(ea, cs, pd, csval)) continue;
+            if (ea == null || !validEntryCandidate(ea, tseg, pd, csval)) continue;
             candStops.putIfAbsent(ea.getOffset(), m);
         }
         if (candStops.isEmpty()) return;
@@ -2075,6 +2115,7 @@ public final class WSJumpTables {
             int k = r.slotOf.get(idx);
             if (k >= bestM) break;
             Address entry = r.targets.get(idx);
+            int entryCs = targetCs(r, entry, cs);
             ArrayDeque<Address> q = new ArrayDeque<>();
             Set<Long> visited = new HashSet<>();
             q.add(entry);
@@ -2083,17 +2124,18 @@ public final class WSJumpTables {
                 Address a = q.removeFirst();
                 if (!visited.add(a.getOffset())) continue;
                 long off = a.getOffset();
-                if (off >= tableLo && off < tableHi) continue;
+                if (a.getAddressSpace().equals(tableStart.getAddressSpace()) && off >= tableLo && off < tableHi) continue;
                 Instruction ins = listing.getInstructionAt(a);
                 if (ins == null) {
                     if (listing.getInstructionContaining(a) != null || listing.getDefinedDataContaining(a) != null) continue;
-                    ins = trialDisassemble(pd, csval, a, cs);
+                    ins = trialDisassemble(pd, csval, a, entryCs);
                 }
                 if (ins == null) continue;
                 if (ins.getFlowType().isCall() && !ins.getFlowType().isComputed()) {
                     boolean isFar = ins.getMnemonicString().equalsIgnoreCase("CALLF");
                     for (Address ft : ins.getFlows()) {
                         if (isFar && siteSpace != null && siteSpace.isOverlaySpace()) continue;
+                        if (!ft.getAddressSpace().equals(tableStart.getAddressSpace())) continue;
                         Integer m = candStops.get(ft.getOffset());
                         if (m != null && m > k && m < bestM) {
                             bestM = m;
@@ -2248,6 +2290,102 @@ public final class WSJumpTables {
         return null;
     }
 
+    private record PushRetfMatch(String baseReg, int offDisp, int tableSeg, String tableSegReg, Instruction earliestLoad) { }
+
+    private record PushWordLoad(Instruction loadInsn, int loadIdx, String segPrefix, String baseReg, int disp) { }
+
+    /** J1-PUSHRET fast pre-filter: true when a plain RETF is immediately fed by two indexed ROM-table pushes. */
+    boolean pushRetfSite(Instruction ins) {
+        if (!ins.getMnemonicString().equalsIgnoreCase("RETF") || ins.getNumOperands() != 0) return false;
+        siteSpace = ins.getAddress().getAddressSpace();
+        return matchPushRetf(ins, predecessors(ins, 16), csOf(ins.getAddress())) != null;
+    }
+
+    /**
+     * J1-PUSHRET: recognize indexed {@code PUSH [tbl+2]; PUSH [tbl]; RETF} (or register-loaded equivalents)
+     * from a constant ROM segment ({@code resolveTableSeg >= 0}), same index register, adjacent {@code +2}/{@code +0}
+     * displacements, balanced stack, and zero intervening flow joins.
+     */
+    PushRetfMatch matchPushRetf(Instruction site, List<Instruction> back, int cs) {
+        if (back.size() < 2) return null;
+        PushWordLoad offLoad = null, segLoad = null;
+        Instruction after = site;
+        int searchLimit = Math.min(back.size(), 12);
+        for (int qi = 0; qi < searchLimit && segLoad == null; qi++) {
+            for (Reference ref : p.getReferenceManager().getReferencesTo(after.getAddress()))
+                if (ref.getReferenceType().isFlow() && !ref.getReferenceType().isFallthrough()) return null;
+            Instruction q = back.get(qi);
+            String mn = q.getMnemonicString().toUpperCase();
+            if (q.getFlowType().isCall() || q.getFlowType().isJump() || q.getFlowType().isConditional()
+                    || q.getFlowType().isTerminal() || mn.startsWith("INT") || mn.startsWith("POP")) return null;
+            String tc = q.toString().toUpperCase().replace(" ", "");
+            if (tc.startsWith("ADDSP,") || tc.startsWith("SUBSP,") || tc.startsWith("MOVSP,")) return null;
+            if (mn.equals("PUSH")) {
+                PushWordLoad loaded = resolvePushedTableWord(q, back, qi);
+                if (loaded == null) return null;
+                if (offLoad == null) offLoad = loaded;
+                else segLoad = loaded;
+            }
+            after = q;
+        }
+        if (offLoad == null || segLoad == null) return null;
+        // Verify zero flow joins/calls/stack-ops all the way back to the earliest load
+        int earliestIdx = Math.max(offLoad.loadIdx(), segLoad.loadIdx());
+        Instruction checkAfter = site;
+        for (int qi = 0; qi <= earliestIdx; qi++) {
+            for (Reference ref : p.getReferenceManager().getReferencesTo(checkAfter.getAddress()))
+                if (ref.getReferenceType().isFlow() && !ref.getReferenceType().isFallthrough()) return null;
+            Instruction q = back.get(qi);
+            String mn = q.getMnemonicString().toUpperCase();
+            if (q.getFlowType().isCall() || q.getFlowType().isJump() || q.getFlowType().isConditional()
+                    || q.getFlowType().isTerminal() || mn.startsWith("INT")) return null;
+            checkAfter = q;
+        }
+        String offSeg = offLoad.segPrefix() == null ? "DS" : offLoad.segPrefix().toUpperCase();
+        String segSeg = segLoad.segPrefix() == null ? "DS" : segLoad.segPrefix().toUpperCase();
+        if (!offSeg.equals(segSeg)) return null;
+        if (!offLoad.baseReg().equals(segLoad.baseReg())) return null;
+        if (segLoad.disp() != offLoad.disp() + 2) return null;
+        // Index register must not be modified between the two loads
+        int loIdx = Math.min(offLoad.loadIdx(), segLoad.loadIdx());
+        for (int qi = loIdx + 1; qi < earliestIdx; qi++) {
+            String t = back.get(qi).toString().toUpperCase().replace(" ", "");
+            if (writes(t, offLoad.baseReg())) return null;
+        }
+        Instruction earliestLoad = back.get(earliestIdx);
+        List<Instruction> loadBack = predecessors(earliestLoad, 16);
+        int tseg = resolveTableSeg(earliestLoad, loadBack, offLoad.segPrefix(), offLoad.baseReg(), cs);
+        if (tseg < 0) return null;
+        return new PushRetfMatch(offLoad.baseReg(), offLoad.disp(), tseg, offSeg, earliestLoad);
+    }
+
+    private PushWordLoad resolvePushedTableWord(Instruction pushInsn, List<Instruction> back, int pushIdx) {
+        String txt = pushInsn.toString();
+        Matcher pm = MEM.matcher(txt);
+        if (pm.find()) {
+            return new PushWordLoad(pushInsn, pushIdx, pm.group(1), pm.group(2).toUpperCase(), disp(pm, 3));
+        }
+        String tc = txt.toUpperCase().replace(" ", "");
+        Matcher rm = Pattern.compile("PUSH(AX|BX|CX|DX|SI|DI|BP)").matcher(tc);
+        if (!rm.matches()) return null;
+        String reg = rm.group(1);
+        for (int j = pushIdx + 1; j < back.size(); j++) {
+            Instruction q = back.get(j);
+            String mn = q.getMnemonicString().toUpperCase();
+            if (q.getFlowType().isCall() || q.getFlowType().isJump() || q.getFlowType().isConditional()
+                    || q.getFlowType().isTerminal() || mn.startsWith("INT")) return null;
+            String qt = q.toString().toUpperCase().replace(" ", "");
+            if (qt.startsWith("MOV" + reg + ",")) {
+                Matcher lm = MEM.matcher(q.toString());
+                if (!lm.find()) return null;
+                String baseReg = lm.group(2).toUpperCase();
+                return new PushWordLoad(q, j, lm.group(1), baseReg, disp(lm, 3));
+            }
+            if (writes(qt, reg)) return null;
+        }
+        return null;
+    }
+
     /** CT1g: total left shift applied to the index along the slice (SHL idx,n / ADD idx,idx) back to its last other
      *  write; constant additions (the base) are skipped. */
     static int scaleShift(List<Instruction> back, String reg) {
@@ -2261,6 +2399,237 @@ public final class WSJumpTables {
             if (writes(t, reg)) break;
         }
         return shift;
+    }
+
+    private record LinExpr(String sym, int coeff) { }
+
+    private static final String[] SCALE_REGS16 = { "AX", "BX", "CX", "DX", "SI", "DI", "BP" };
+    private static final Pattern PAT_MOV_IMM16 = Pattern.compile("MOV(AX|BX|CX|DX|SI|DI|BP),0X([0-9A-F]+)");
+    private static final Pattern PAT_MOV_IMM8 = Pattern.compile("MOV([ABCD][LH]),0X([0-9A-F]+)");
+    private static final Pattern PAT_ZERO16 = Pattern.compile("(?:XOR|SUB)(AX|BX|CX|DX|SI|DI|BP),\\1");
+    private static final Pattern PAT_ZERO8 = Pattern.compile("(?:XOR|SUB)([ABCD][LH]),\\1");
+    private static final Pattern PAT_MOV_REG16 = Pattern.compile("MOV(AX|BX|CX|DX|SI|DI|BP),(AX|BX|CX|DX|SI|DI|BP)");
+    private static final Pattern PAT_SHL16 = Pattern.compile("SHL(AX|BX|CX|DX|SI|DI|BP),(0X[0-9A-F]+|1)");
+    private static final Pattern PAT_ADDSUB_IMM16 = Pattern.compile("(?:ADD|SUB)(AX|BX|CX|DX|SI|DI|BP),0X([0-9A-F]+)");
+    private static final Pattern PAT_ADD_REG16 = Pattern.compile("ADD(AX|BX|CX|DX|SI|DI|BP),(AX|BX|CX|DX|SI|DI|BP)");
+    private static final Pattern PAT_SUB_REG16 = Pattern.compile("SUB(AX|BX|CX|DX|SI|DI|BP),(AX|BX|CX|DX|SI|DI|BP)");
+    private static final Pattern PAT_IMUL3 = Pattern.compile("IMUL(AX|BX|CX|DX|SI|DI|BP),(AX|BX|CX|DX|SI|DI|BP),0X([0-9A-F]+)");
+    private static final Pattern PAT_IMUL2 = Pattern.compile("IMUL(AX|BX|CX|DX|SI|DI|BP),0X([0-9A-F]+)");
+    private static final Pattern PAT_MUL1_16 = Pattern.compile("I?MUL(AX|BX|CX|DX|SI|DI|BP)");
+    private static final Pattern PAT_MUL1_8 = Pattern.compile("I?MUL([ABCD][LH])");
+
+    /**
+     * CT1g-MUL: compute the exact constant byte-stride multiplier applied to {@code reg} along the call/branch-free
+     * backward slice {@code back}. Handles power-of-two {@code SHL}/{@code ADD r,r} (up to 256) as well as constant
+     * {@code MUL}/{@code IMUL} and {@code SHL+ADD}/{@code SHL-SUB} linear combinations (up to 64). Returns 1 if no
+     * constant multiplier > 1 is proven.
+     */
+    static int scaleStride(List<Instruction> back, String reg) {
+        if (back == null || back.isEmpty() || reg == null) return 1;
+        int limit = 0;
+        while (limit < back.size()) {
+            Instruction q = back.get(limit);
+            String mn = q.getMnemonicString().toUpperCase();
+            if (q.getFlowType().isCall() || q.getFlowType().isJump() || q.getFlowType().isConditional()
+                    || q.getFlowType().isTerminal() || mn.startsWith("INT")) break;
+            limit++;
+        }
+        if (limit == 0) return 1;
+        Map<String, LinExpr> exprs = new HashMap<>();
+        Map<String, Integer> consts = new HashMap<>();
+        for (String r : SCALE_REGS16) exprs.put(r, new LinExpr(r, 1));
+        for (int idx = limit - 1, step = 0; idx >= 0; idx--, step++) {
+            String t = back.get(idx).toString().toUpperCase().replace(" ", "");
+            Matcher m;
+            if ((m = PAT_MOV_IMM16.matcher(t)).matches()) {
+                String dst = m.group(1);
+                consts.put(dst, Integer.parseInt(m.group(2), 16) & 0xFFFF);
+                exprs.remove(dst);
+                clearByteConsts(consts, dst);
+                continue;
+            }
+            if ((m = PAT_MOV_IMM8.matcher(t)).matches()) {
+                String dst = m.group(1);
+                int val = Integer.parseInt(m.group(2), 16) & 0xFF;
+                consts.put(dst, val);
+                String w = dst.charAt(0) + "X";
+                consts.remove(w);
+                exprs.put(w, new LinExpr(w + "@" + step, 1));
+                continue;
+            }
+            if ((m = PAT_ZERO16.matcher(t)).matches()) {
+                String dst = m.group(1);
+                consts.put(dst, 0);
+                exprs.remove(dst);
+                clearByteConsts(consts, dst);
+                continue;
+            }
+            if ((m = PAT_ZERO8.matcher(t)).matches()) {
+                String dst = m.group(1);
+                consts.put(dst, 0);
+                String w = dst.charAt(0) + "X";
+                consts.remove(w);
+                exprs.put(w, new LinExpr(w + "@" + step, 1));
+                continue;
+            }
+            if ((m = PAT_MOV_REG16.matcher(t)).matches()) {
+                String dst = m.group(1), src = m.group(2);
+                if (!dst.equals(src)) {
+                    LinExpr es = exprs.get(src);
+                    if (es != null) exprs.put(dst, es); else exprs.remove(dst);
+                    Integer cs = consts.get(src);
+                    if (cs != null) consts.put(dst, cs); else consts.remove(dst);
+                    clearByteConsts(consts, dst);
+                }
+                continue;
+            }
+            if ((m = PAT_SHL16.matcher(t)).matches()) {
+                String dst = m.group(1);
+                int sh = m.group(2).equals("1") ? 1 : Integer.parseInt(m.group(2).substring(2), 16);
+                if (sh >= 1 && sh <= 8) {
+                    LinExpr ed = exprs.get(dst);
+                    if (ed != null) {
+                        int nc = ed.coeff() << sh;
+                        boolean pow2 = (nc & (nc - 1)) == 0;
+                        if (nc <= (pow2 ? 256 : 64)) exprs.put(dst, new LinExpr(ed.sym(), nc));
+                        else exprs.remove(dst);
+                    }
+                    Integer cd = consts.get(dst);
+                    if (cd != null) consts.put(dst, (cd << sh) & 0xFFFF);
+                } else {
+                    exprs.put(dst, new LinExpr(dst + "@" + step, 1));
+                    consts.remove(dst);
+                }
+                clearByteConsts(consts, dst);
+                continue;
+            }
+            if ((m = PAT_ADDSUB_IMM16.matcher(t)).matches()) {
+                String dst = m.group(1);
+                Integer cd = consts.get(dst);
+                if (cd != null) {
+                    int imm = Integer.parseInt(m.group(2), 16);
+                    consts.put(dst, (t.startsWith("ADD") ? cd + imm : cd - imm) & 0xFFFF);
+                }
+                clearByteConsts(consts, dst);
+                continue;
+            }
+            if ((m = PAT_ADD_REG16.matcher(t)).matches()) {
+                String dst = m.group(1), src = m.group(2);
+                if (dst.equals(src)) {
+                    LinExpr ed = exprs.get(dst);
+                    if (ed != null) {
+                        int nc = ed.coeff() << 1;
+                        boolean pow2 = (nc & (nc - 1)) == 0;
+                        if (nc <= (pow2 ? 256 : 64)) exprs.put(dst, new LinExpr(ed.sym(), nc));
+                        else exprs.remove(dst);
+                    }
+                    Integer cd = consts.get(dst);
+                    if (cd != null) consts.put(dst, (cd << 1) & 0xFFFF);
+                } else {
+                    LinExpr ed = exprs.get(dst), es = exprs.get(src);
+                    if (ed != null && es != null && ed.sym().equals(es.sym())) {
+                        int nc = ed.coeff() + es.coeff();
+                        if (nc <= 64) exprs.put(dst, new LinExpr(ed.sym(), nc));
+                        else exprs.remove(dst);
+                        consts.remove(dst);
+                    } else if (consts.containsKey(src)) {
+                        // Adding a constant base register preserves the index's stride
+                        if (consts.containsKey(dst)) consts.put(dst, (consts.get(dst) + consts.get(src)) & 0xFFFF);
+                    } else if (consts.containsKey(dst)) {
+                        if (es != null) exprs.put(dst, es); else exprs.remove(dst);
+                        consts.remove(dst);
+                    } else {
+                        exprs.put(dst, new LinExpr(dst + "@" + step, 1));
+                        consts.remove(dst);
+                    }
+                }
+                clearByteConsts(consts, dst);
+                continue;
+            }
+            if ((m = PAT_SUB_REG16.matcher(t)).matches()) {
+                String dst = m.group(1), src = m.group(2);
+                LinExpr ed = exprs.get(dst), es = exprs.get(src);
+                if (ed != null && es != null && ed.sym().equals(es.sym()) && ed.coeff() > es.coeff()) {
+                    exprs.put(dst, new LinExpr(ed.sym(), ed.coeff() - es.coeff()));
+                } else {
+                    exprs.put(dst, new LinExpr(dst + "@" + step, 1));
+                }
+                consts.remove(dst);
+                clearByteConsts(consts, dst);
+                continue;
+            }
+            if ((m = PAT_IMUL3.matcher(t)).matches()) {
+                String dst = m.group(1), src = m.group(2);
+                int k = Integer.parseInt(m.group(3), 16);
+                LinExpr es = exprs.get(src);
+                if (es != null && k >= 2 && k <= 64 && es.coeff() * k <= 64) {
+                    exprs.put(dst, new LinExpr(es.sym(), es.coeff() * k));
+                } else {
+                    exprs.put(dst, new LinExpr(dst + "@" + step, 1));
+                }
+                consts.remove(dst);
+                clearByteConsts(consts, dst);
+                continue;
+            }
+            if ((m = PAT_IMUL2.matcher(t)).matches()) {
+                String dst = m.group(1);
+                int k = Integer.parseInt(m.group(2), 16);
+                LinExpr ed = exprs.get(dst);
+                if (ed != null && k >= 2 && k <= 64 && ed.coeff() * k <= 64) {
+                    exprs.put(dst, new LinExpr(ed.sym(), ed.coeff() * k));
+                } else {
+                    exprs.put(dst, new LinExpr(dst + "@" + step, 1));
+                }
+                consts.remove(dst);
+                clearByteConsts(consts, dst);
+                continue;
+            }
+            if ((m = PAT_MUL1_16.matcher(t)).matches()) {
+                String src = m.group(1);
+                Integer cs = consts.get(src), ca = consts.get("AX");
+                LinExpr ea = exprs.get("AX"), es = exprs.get(src);
+                if (cs != null && cs >= 2 && cs <= 64 && ea != null && ea.coeff() * cs <= 64) {
+                    exprs.put("AX", new LinExpr(ea.sym(), ea.coeff() * cs));
+                } else if (ca != null && ca >= 2 && ca <= 64 && es != null && es.coeff() * ca <= 64) {
+                    exprs.put("AX", new LinExpr(es.sym(), es.coeff() * ca));
+                } else {
+                    exprs.put("AX", new LinExpr("AX@" + step, 1));
+                }
+                consts.remove("AX"); clearByteConsts(consts, "AX");
+                exprs.put("DX", new LinExpr("DX@" + step, 1));
+                consts.remove("DX"); clearByteConsts(consts, "DX");
+                continue;
+            }
+            if ((m = PAT_MUL1_8.matcher(t)).matches()) {
+                String src = m.group(1);
+                Integer cs = consts.get(src), ca = consts.get("AL");
+                if (cs != null && cs >= 2 && cs <= 64) {
+                    exprs.put("AX", new LinExpr("AL@" + step, cs));
+                } else if (ca != null && ca >= 2 && ca <= 64) {
+                    exprs.put("AX", new LinExpr(src + "@" + step, ca));
+                } else {
+                    exprs.put("AX", new LinExpr("AX@" + step, 1));
+                }
+                consts.remove("AX"); clearByteConsts(consts, "AX");
+                continue;
+            }
+            for (String r : SCALE_REGS16) {
+                if (writes(t, r)) {
+                    exprs.put(r, new LinExpr(r + "@" + step, 1));
+                    consts.remove(r);
+                    clearByteConsts(consts, r);
+                }
+            }
+        }
+        LinExpr res = exprs.get(reg);
+        return res != null && res.coeff() > 1 ? res.coeff() : 1;
+    }
+
+    private static void clearByteConsts(Map<String, Integer> consts, String reg16) {
+        if (reg16.length() == 2 && reg16.charAt(1) == 'X') {
+            consts.remove(reg16.charAt(0) + "L");
+            consts.remove(reg16.charAt(0) + "H");
+        }
     }
 
     /** J1c: index register loaded from a byte (zero- or sign-extended) before scaling.

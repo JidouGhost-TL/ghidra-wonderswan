@@ -37,7 +37,12 @@ import ghidra.util.task.TaskMonitor;
  *   R1  register return values from caller/callee evidence ({@link WSReturns});
  *   L1  proven register interfaces and per-routine preservation models ({@link WSCallLocks});
  *   V1  RAM flags written by interrupt handlers and polled in spin-wait loops are volatile
- *       ({@link WSVolatile}).
+ *       ({@link WSVolatile});
+ *   IO-EQUATE  attach hardware port equates to constant {@code MOV DX, imm} instructions feeding {@code IN/OUT DX}
+ *       ({@link WSPortAccess}).
+ * When no execution evidence is available ({@code ev == null}, e.g. static-only mode), the static-capable
+ * rules ({@code B3} static bank proofs, {@code J1} statically bounded jump tables, {@code K1/C1} calling
+ * convention, and {@code IO-EQUATE}) still run on an empty observation set.
  */
 public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
     public static final String NAME = "WonderSwan Execution Evidence (repair)";
@@ -45,7 +50,8 @@ public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
     private static final String OPT_CC = "Apply default calling convention (rule C1)";
     private static final String OPT_CP = "Follow code-pointer variables (rules F1-F4)";
     private static final String OPT_GAP = "Classify unreferenced code after terminators (rules G1/U1)";
-    private boolean jumpTables = true, convention = true, codePointers = true, gapCode = true;
+    private static final String OPT_IO = "Apply DX port equates (rule IO-EQUATE)";
+    private boolean jumpTables = true, convention = true, codePointers = true, gapCode = true, portEquates = true;
 
     public WSEvidenceRepairAnalyzer() {
         super(NAME, "Checks analysis results against the execution evidence collected by '"
@@ -67,6 +73,7 @@ public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
         o.registerOption(OPT_CC, convention, null, "Set the compiler spec's default convention on functions without a user/imported signature");
         o.registerOption(OPT_GAP, gapCode, null, "Disassemble structurally proven code after RET/JMP that nothing references: dead branches (G1, no function) and unreferenced functions (U1)");
         o.registerOption(OPT_CP, codePointers, null, "Disassemble code reached through far/near code-pointer variables (constant stores, setter functions, IVT) and pushed return addresses");
+        o.registerOption(OPT_IO, portEquates, null, "Attach WonderSwan hardware port equates to constant MOV DX, imm instructions used by IN/OUT DX");
     }
 
     @Override
@@ -75,6 +82,7 @@ public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
         convention = o.getBoolean(OPT_CC, convention);
         codePointers = o.getBoolean(OPT_CP, codePointers);
         gapCode = o.getBoolean(OPT_GAP, gapCode);
+        portEquates = o.getBoolean(OPT_IO, portEquates);
     }
 
     @Override
@@ -86,13 +94,47 @@ public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
         catch (Exception e) { log.appendMsg(NAME + ": C0/H2 failed: " + e); Msg.error(this, "C0/H2 failed", e); }
         WSEvidence ev = WSEvidenceAnalyzer.EVIDENCE.get(program);
         if (ev == null) {
-            // No execution evidence (emulation failed or disabled): the evidence rules cannot run, but K1/C1 decide
-            // from the code alone, so the convention is still applied.
-            log.appendMsg(NAME + ": no execution evidence; only K1/C1 run");
-            Msg.warn(this, NAME + ": no execution evidence; only K1/C1 run");
-            if (!convention) return false;
-            try { log.appendMsg(NAME + ": " + applyConvention(program, line -> { })); }
-            catch (Exception e) { Msg.error(this, NAME + ": rule C1 failed: " + e, e); log.appendMsg(NAME + ": rule C1 failed: " + e); }
+            // No execution evidence (emulation failed or disabled): dynamic evidence rules cannot run,
+            // but static-capable rules (B3 static bank proofs, J1 statically bounded jump tables,
+            // K1/C1 calling convention, and IO-EQUATE port equates) still run on an empty observation set.
+            log.appendMsg(NAME + ": no execution evidence; running static-capable rules (B3, J1, K1/C1, IO-EQUATE)");
+            Msg.warn(this, NAME + ": no execution evidence; running static-capable rules (B3, J1, K1/C1, IO-EQUATE)");
+            WSEvidence empty = new WSEvidence();
+            empty.provenance = "static-only (no execution evidence)";
+            try (WSEvidenceAnalyzer.Seeder s = new WSEvidenceAnalyzer.Seeder(program, empty, WSEvidenceAnalyzer.REPORT.get(program), true, monitor, log)) {
+                List<String> parts = new ArrayList<>(), failed = new ArrayList<>();
+                rule("B3", s, program, log, failed, () -> s.resolveWindowFlows());
+                WSJumpTables j = jumpTables ? new WSJumpTables(program, empty, line -> s.emit("%s", line)) : null;
+                if (j != null) {
+                    for (int round = 0; round < 8; round++) {
+                        long before = program.getListing().getNumInstructions();
+                        rule("J1", s, program, log, failed, () -> j.apply(monitor));
+                        if (program.getListing().getNumInstructions() > before) {
+                            rule("B3", s, program, log, failed, () -> s.resolveWindowFlows());
+                            rule("C0", s, program, log, failed, () -> WSCodeContext.seedRomDefaults(program));
+                        }
+                        if (program.getListing().getNumInstructions() == before) break;
+                    }
+                    rule("J1r", s, program, log, failed, () -> j.restoreClearedSites(monitor));
+                    rule("J1l-finish", s, program, log, failed, () -> j.finish());
+                    rule("C", s, program, log, failed, () -> parts.add(j.tagHazards(line -> {
+                        log.appendMsg(NAME + ": " + line);
+                        Msg.warn(this, NAME + ": " + line);
+                    }, WSSwitchOrderAnalyzer.beforeSwitch(program))));
+                    parts.add(j.summary());
+                }
+                if (convention) rule("C1", s, program, log, failed, () -> parts.add(applyConvention(program, line -> s.emit("%s", line))));
+                if (portEquates) rule("IO-EQUATE", s, program, log, failed, () -> parts.add(WSPortAccess.applyPortEquates(program, line -> s.emit("%s", line), monitor)));
+                String sum = NAME + " (static-only): " + s.summary() + (parts.isEmpty() ? "" : ", " + String.join(", ", parts))
+                    + (failed.isEmpty() ? "" : "; RULES FAILED: " + failed);
+                log.appendMsg(sum);
+                s.emit("{\"rule\":\"phase2-static\",\"summary\":\"%s\"}", sum.replace("\\", "/").replace("\"", "'"));
+            }
+            catch (CancelledException c) { throw c; }
+            catch (Exception e) {
+                Msg.error(this, NAME + ": static-only pass failed: " + e, e);
+                log.appendException(e);
+            }
             return true;
         }
         // Each rule runs on its own: a failing rule is reported (analysis log, Msg error, ERROR line in the
@@ -120,6 +162,10 @@ public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
                     if (cp != null) rule("F1-F4", s, program, log, failed, () -> cp.apply());
                     // G1/U1 only once the reference-driven rules are stable: a gap they explain is not "unreferenced"
                     if (gc != null && program.getListing().getNumInstructions() == before) rule("G1/U1", s, program, log, failed, () -> gc.apply());
+                    if (program.getListing().getNumInstructions() > before) {
+                        rule("B3", s, program, log, failed, () -> s.resolveWindowFlows());
+                        rule("C0", s, program, log, failed, () -> WSCodeContext.seedRomDefaults(program));
+                    }
                     if (program.getListing().getNumInstructions() == before) break;
                 }
                 j3fresh[0] = 0;
@@ -129,6 +175,8 @@ public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
                     j3fresh[0] = r.fresh();
                 });
                 if (j3fresh[0] == 0) break;
+                rule("B3", s, program, log, failed, () -> s.resolveWindowFlows());
+                rule("C0", s, program, log, failed, () -> WSCodeContext.seedRomDefaults(program));
             }
             if (j != null) rule("J1r", s, program, log, failed, () -> j.restoreClearedSites(monitor));
             if (j != null) rule("J1l-finish", s, program, log, failed, () -> j.finish());
@@ -177,6 +225,7 @@ public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
                 v.apply();
                 parts.add(v.summary());
             });
+            if (portEquates) rule("IO-EQUATE", s, program, log, failed, () -> parts.add(WSPortAccess.applyPortEquates(program, line -> s.emit("%s", line), monitor)));
             String sum = NAME + ": " + s.summary() + (parts.isEmpty() ? "" : ", " + String.join(", ", parts))
                 + (failed.isEmpty() ? "" : "; RULES FAILED: " + failed);
             log.appendMsg(sum);
@@ -315,9 +364,10 @@ public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
         if (def == null) return "C1 no default convention";
         WSCompilerRules k = WSCompilerRules.measure(program);
         boolean lsi = k.lsi() && program.getCompilerSpec().getCallingConvention("__lsic86") != null;
+        boolean lsiFar = lsi && program.getCompilerSpec().getCallingConvention("__lsic86_far") != null;
         String cc = lsi ? "__lsic86" : def.getName();
         emit.accept(String.format("{\"rule\":\"K1\",\"family\":\"%s\",\"evidence\":\"%s\"}", lsi ? "LSI C-86" : "default", k.evidence()));
-        int set = 0, kept = 0, specialized = 0;
+        int set = 0, setFar = 0, kept = 0, specialized = 0;
         for (Function f : program.getFunctionManager().getFunctions(true)) {
             SourceType src = f.getSignatureSource();
             if (src == SourceType.USER_DEFINED || src == SourceType.IMPORTED) { kept++; continue; }
@@ -325,9 +375,14 @@ public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
             if (WSCallLocks.reconcileConvention(f, cc, emit)) { specialized++; continue; }
             if (WSAsmAxLiveThrough.reconcileConvention(f, cc, emit)) { specialized++; continue; }
             if (WSAsmBxLiveThrough.reconcileConvention(f, cc, emit)) { specialized++; continue; }
-            if (!cc.equals(f.getCallingConventionName())) { f.setCallingConvention(cc); set++; }
+            String targetCc = lsiFar && WSCompilerRules.isPureFarLsiFunction(program, f) ? "__lsic86_far" : cc;
+            if (!targetCc.equals(f.getCallingConventionName())) {
+                f.setCallingConvention(targetCc);
+                set++;
+                if ("__lsic86_far".equals(targetCc)) setFar++;
+            }
         }
-        emit.accept(String.format("{\"rule\":\"C1\",\"convention\":\"%s\",\"set\":%d,\"kept_user_or_imported\":%d,\"specialized\":%d}", cc, set, kept, specialized));
-        return "C1 " + cc + " set on " + set + " functions (kept " + kept + ")";
+        emit.accept(String.format("{\"rule\":\"C1\",\"convention\":\"%s\",\"set\":%d,\"set_far\":%d,\"kept_user_or_imported\":%d,\"specialized\":%d}", cc, set, setFar, kept, specialized));
+        return "C1 " + cc + " set on " + set + " functions" + (setFar > 0 ? " (" + setFar + " __lsic86_far)" : "") + " (kept " + kept + ")";
     }
 }

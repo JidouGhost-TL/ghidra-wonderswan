@@ -55,6 +55,8 @@ public final class WSEvidence {
     public String provenance = "";
     /** B3 site|linear keys already resolved (terminal outcomes never change; the repair pass skips them). */
     public final java.util.Set<String> b3resolved = new java.util.HashSet<>();
+    /** B3 site|linear keys already reported as UNOBSERVED (retried in later rounds without duplicate log lines). */
+    public final java.util.Set<String> b3unobservedReported = new java.util.HashSet<>();
     /** Rule E0b: computed-branch edges carried across interrupt handler flow, and those later
      *  resolved at a same-context (post-IRET) instruction. Only known for in-process WSMachine
      *  runs ({@link #e0bKnown}); loaded or Mesen evidence leaves them unset. */

@@ -547,9 +547,10 @@ public class WSEvidenceAnalyzer extends AbstractAnalyzer {
                     Integer selected = WSRomEvidence.staticBank(p, i, lin);
                     Set<Integer> banks = selected == null ? ev.windowBanks.get(lin) : Set.of(selected);
                     if (banks == null || banks.isEmpty()) {
-                        b3unobserved++;
-                        ev.b3resolved.add(doneKey);
-                        emit("{\"rule\":\"B3\",\"site\":\"%s\",\"target\":\"%05x\",\"outcome\":\"UNOBSERVED\"}", i.getAddress(), lin);
+                        if (ev.b3unobservedReported.add(doneKey)) {
+                            b3unobserved++;
+                            emit("{\"rule\":\"B3\",\"site\":\"%s\",\"target\":\"%05x\",\"outcome\":\"UNOBSERVED\"}", i.getAddress(), lin);
+                        }
                         continue;
                     }
                     if (banks.size() > 1) {
