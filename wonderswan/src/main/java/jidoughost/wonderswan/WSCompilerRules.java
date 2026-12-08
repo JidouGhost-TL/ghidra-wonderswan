@@ -74,6 +74,31 @@ final class WSCompilerRules {
         return r;
     }
 
+    /** S1: true when a function returns exclusively via plain RETF (4-byte return address)
+     *  and has zero incoming near CALL references. Mixed near/far functions keep __lsic86. */
+    static boolean isPureFarLsiFunction(Program p, Function f) {
+        if (f == null || f.isExternal() || f.isThunk() || f.isInline()) return false;
+        Listing listing = p.getListing();
+        int retfCount = 0;
+        for (Instruction ins : listing.getInstructions(f.getBody(), true)) {
+            String mn = ins.getMnemonicString().toUpperCase();
+            if (mn.equals("RETF")) {
+                if (ins.getNumOperands() != 0) return false;
+                retfCount++;
+            } else if (mn.equals("RET") || mn.equals("IRET")) {
+                return false;
+            }
+        }
+        if (retfCount == 0) return false;
+        for (ghidra.program.model.symbol.Reference ref : p.getReferenceManager().getReferencesTo(f.getEntryPoint())) {
+            if (!ref.getReferenceType().isCall()) continue;
+            Instruction call = listing.getInstructionAt(ref.getFromAddress());
+            if (call == null) continue;
+            if (!call.getMnemonicString().equalsIgnoreCase("CALLF")) return false;
+        }
+        return true;
+    }
+
     /** D0: the dominant single DS among executed addresses, or -1 when DS = 0 stays the default. */
     static int dominantDs(WSEvidence ev) {
         return dominant(ev.ds);
