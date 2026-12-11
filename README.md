@@ -28,7 +28,7 @@ Come discuss the wonders of WonderSwan RE, modding, etc... also the best way to 
 
 Check both `v30mz` and `wonderswan` ZIPs against the release's `SHA256SUMS`. In Ghidra 12.1.3,
 open **File → Install Extensions**, add V30MZ first and WonderSwan second, enable both and
-restart. [Extension v0.1.0 downloads](https://github.com/JidouGhost-TL/ghidra-wonderswan/releases/tag/v0.1.0)
+restart. [Extension v0.2.0 downloads](https://github.com/JidouGhost-TL/ghidra-wonderswan/releases/tag/v0.2.0)
 · [Installation guide](https://jidoughost-tl.github.io/wonderswan-wiki/guides/installation)
 
 ## Build from source
