@@ -34,7 +34,8 @@ material.
    (no 0F map, no REPC/REPNC, no FPO2, no 8080 mode) and no FPU. There are no 386+ prefixes or
    instructions. Sources: [WM:3], [DS:524-530], [DS:1721-1760], [ST:12433-13757].
 2. **Seven fully undefined one-byte opcodes:** 0F, 63, 64, 65, 66, 67 and F1 ([ST:12517],
-   [ST:12936-12952], [ST:13653]). 9B (WAIT/POLL) is effectively a NOP on WonderSwan.
+   [ST:12936-12952], [ST:13653]; note that `F1` hardware behavior is unresolved across emulators —
+   see [V30MZ-UNDEFINED-ENCODINGS.md](V30MZ-UNDEFINED-ENCODINGS.md)). 9B (WAIT/POLL) is effectively a NOP on WonderSwan.
 3. **Undefined opcodes never trap.** There is no vector 6 or 7 ([ST:4055-4059], [ST:4372-4385],
    [WN:52-54]). An undefined *one-byte* opcode takes 1 byte ([CT:281-285], [ST:4375-4376]). An
    undefined *sub-opcode* still consumes its ModRM byte and displacement ([ST:13948-13953],
