@@ -38,7 +38,8 @@ material.
 3. **Undefined opcodes never trap.** There is no vector 6 or 7 ([ST:4055-4059], [ST:4372-4385],
    [WN:52-54]). An undefined *one-byte* opcode takes 1 byte ([CT:281-285], [ST:4375-4376]). An
    undefined *sub-opcode* still consumes its ModRM byte and displacement ([ST:13948-13953],
-   [ST:14024-14029]). For F6/F7 /1, no source says whether the immediate is consumed — **unresolved**.
+   [ST:14024-14029]). For F6/F7 /1, cross-emulator verification confirms 2+D bytes with no immediate
+   (see [V30MZ-UNDEFINED-ENCODINGS.md](V30MZ-UNDEFINED-ENCODINGS.md)).
 4. **Prefixes:** 26, 2E, 36, 3E, F2, F3 and F0 only ([ST:3978-3995], [ST:12391-12421],
    [DS:1739,1753]). 64, 65, 66 and 67 are one-byte NOPs, not prefixes ([ST:13742-13757], [CT:283-285]).
 5. **Ghidra real mode accepts several things the V30MZ does not have.** These must be removed:
@@ -135,7 +136,7 @@ Notes on specific bytes:
 | 8F | POP Ev | ? | ? | ? | ? | ? | ? | ? | /0 per [DS:3698-3700], [WI:1624]. **/1-/7: all sources silent.** STSWS writes POP mem as `10001111 aa---mmm` ([ST:5340]), which suggests "don't care", but that notation only means "not part of the memory operand" ([ST:3560-3561]) — so this is not proof. |
 | C0, C1, D0-D3 | ROL | ROR | RCL | RCR | SHL | SHR | **undefined, writes 0** | SAR | [ST:13816-13877]: /6 "still has a memory operand and produces a result of zero, which is stored". [CT:311-317] confirms for C0/C1 (/6 "zeros al/ax"). The effect of /6 on flags is **not documented** by any source. |
 | C6, C7 | MOV E,I | ? | ? | ? | ? | ? | ? | ? | /0 per [DS:3568-3571], [WI:1441-1443]. **/1-/7: all sources silent.** STSWS writes `1100011W aa---mmm` ([ST:5123]); the same notation caveat as for 8F applies. Immediate consumption for /1-/7 is unknown. |
-| F6, F7 | TEST E,I | **undefined** | NOT | NEG | MUL | IMUL | DIV | IDIV | [ST:13882-13953]. For /1, STSWS says it "has a memory operand and any additional bytes of instruction code required by it are present. If the memory operand specifies an offset, no memory is actually accessed" ([ST:13950-13953]). It does **not** say whether an imm8/imm16 follows. [CT:339-341] says F6 C8 / F7 C8 "doesn't seem to change flags or registers (1 cycle)" — **length unresolved.** (The Intel 8086 treats /1 as TEST, but that is not a local source.) |
+| F6, F7 | TEST E,I | **undefined** | NOT | NEG | MUL | IMUL | DIV | IDIV | [ST:13882-13953]. For /1, STSWS says it "has a memory operand and any additional bytes of instruction code required by it are present. If the memory operand specifies an offset, no memory is actually accessed" ([ST:13950-13953]). [CT:339-341] confirms F6 C8 / F7 C8 does not change flags or registers (1 cycle), and cross-emulator verification confirms **2+D bytes with no immediate** (see [V30MZ-UNDEFINED-ENCODINGS.md](V30MZ-UNDEFINED-ENCODINGS.md)). |
 | FE | INC Eb | DEC Eb | CALL Ev | CALLF Mp | JMP Ev | JMPF Mp | PUSH Ev | **undefined** | /2-/6: STSWS encodes CALL, BR and PUSH as `1111111-` with W don't-care ([ST:9875-9880], [ST:10164-10169], [ST:5515]). [CT:343-345]: "0xFE,0xD0 - 0xFE,0xF0: Does the same as 0xFF variants (CALL, BRA & PUSH)". Group 2 /7 is invalid ([ST:14015-14029]). These sources agree. |
 | FF | INC Ev | DEC Ev | CALL Ev | CALLF Mp | JMP Ev | JMPF Mp | PUSH Ev | **undefined** | [ST:13958-14029]. /7 "has a memory operand ... no memory is actually accessed" ([ST:14026-14029]); [CT:347-349]: FF F8 "doesn't seem to do anything". |
 
@@ -157,7 +158,7 @@ Notes on specific bytes:
 | Is an exception raised? | **No**, for undefined opcodes or sub-opcodes. Vector 6 is unused; vector 7 is unused. | [ST:4055-4059], [ST:4360-4385], [WN:52-54] |
 | Bytes consumed by an undefined one-byte opcode (0F 63 64 65 66 67, and F1 per STSWS) | **1 byte.** Execution continues "at the next byte as the start of a new instruction". | [ST:4374-4376], [CT:20], [CT:279-285] (1 cycle each) |
 | Bytes consumed by an undefined sub-opcode (F6/F7 /1, FE/FF /7, C0-D3 /6) | Prefixes + opcode + ModRM + displacement ("any bytes used to supply their prefixes, opcode, sub-opcode, memory operand or immediate operand are skipped over"). | [ST:4055-4059], [ST:13950-13953], [ST:14026-14029] |
-| Is the immediate consumed for F6/F7 /1? | **Unknown.** [ST:4055-4059] mentions skipping "immediate operand" bytes in general, but the group-1 note lists only the memory operand. | — |
+| Is the immediate consumed for F6/F7 /1? | **No** (2+D bytes, no imm8/imm16 fetch). Confirmed across ARMV30MZ, Mesen, and ares (`4b43bbf8`). See [V30MZ-UNDEFINED-ENCODINGS.md](V30MZ-UNDEFINED-ENCODINGS.md) for full cross-emulator evidence. | [V30MZ-UNDEFINED-ENCODINGS.md](V30MZ-UNDEFINED-ENCODINGS.md) |
 | Wording conflict | [ST:4055-4059] (skip all operand bytes) and [ST:4374-4376] (continue at the next byte) agree only for one-byte opcodes. The vector-6 note is a simplification. | — |
 | Undefined *instructions* of V20/V30 (ADD4S etc.) | Datasheet: "An undefined result is obtained by executing these instructions" ([DS:524-530], [DS:1756-1760]). Testers: 0F is a 1-byte NOP ([CT:281]). | The datasheet promises nothing. In practice, 0F <x> runs as a NOP followed by whatever <x> decodes to. |
 | Is it really a "NOP"? | WSdev: "treats most unimplemented instructions as NOPs" ([WN:53]) — "most", which leaves F1 open ([CT:337]). C0-D3 /6 is **not** a NOP: it writes 0 ([ST:13874-13877]). | — |
@@ -320,7 +321,9 @@ Things that matter for control-flow modelling:
 
 ---
 
-## 9. SLEIGH derivation plan (restricted derivative of `x86:LE:16:Real Mode`)
+## 9. SLEIGH derivation plan (historical; restricted derivative of `x86:LE:16:Real Mode`)
+
+> **Historical note:** This section records the original derivation plan used to build `v30mz/data/languages/`. The live SLEIGH implementation is in `v30mz/data/languages/`; see [V30MZ-UNDEFINED-ENCODINGS.md](V30MZ-UNDEFINED-ENCODINGS.md) for subsequent cross-emulator verdicts on undefined encodings.
 
 ### 9.1 Language and spec scaffolding
 

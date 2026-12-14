@@ -26,9 +26,9 @@ Come discuss the wonders of WonderSwan RE, modding, etc... also the best way to 
 
 ## Install a release
 
-Check both `v30mz` and `wonderswan` ZIPs against the release's `SHA256SUMS`. In Ghidra 12.1.3,
-open **File → Install Extensions**, add V30MZ first and WonderSwan second, enable both and
-restart. [Extension v0.2.0 downloads](https://github.com/JidouGhost-TL/ghidra-wonderswan/releases/tag/v0.2.0)
+Download the `v30mz` and `wonderswan` ZIPs from the latest release and verify both against the
+release's `SHA256SUMS`. In Ghidra 12.1.3, open **File → Install Extensions**, add V30MZ first and
+WonderSwan second, enable both, and restart. [Releases](https://github.com/JidouGhost-TL/ghidra-wonderswan/releases)
 · [Installation guide](https://jidoughost-tl.github.io/wonderswan-wiki/guides/installation)
 
 ## Build from source
@@ -58,10 +58,17 @@ Gotchas:
 
 ## Use
 
-Follow a far call through two bank overlays, check original-file offsets, and compare an observed
-runtime selector with a static-only import. [Banked-call exercise with generated cartridges](examples/banked-call/README.md)
+WonderSwan cartridges using standard 8-bit banking divide ROM into 64 KiB banks aligned to the top
+of the bank index so the final bank is always `0xFF` (holding the reset vector and cartridge footer).
+The upper 768 KiB of the CPU's 20-bit address space (`4000:0000`–`F000:FFFF`) maps a linear window of
+banks ending at `0xFF`, while two 64 KiB switchable windows (`2000:0000` and `3000:0000`) swap in
+any ROM bank through ports `0xC2` and `0xC3` — see the
+[Getting Started guide](https://jidoughost-tl.github.io/wonderswan-wiki/guides/getting-started) for
+a walkthrough, or try the
+[banked-call exercise with generated cartridges](examples/banked-call/README.md).
 
-Import and analyse a cartridge (GUI: File → Import picks the *WonderSwan Cartridge* loader):
+Import and analyse a cartridge (in the GUI, **File → Import File…** selects the *WonderSwan Cartridge*
+loader):
 
 ```sh
 export GHIDRA_INSTALL_DIR=/path/to/ghidra_12.1.3_PUBLIC
@@ -69,19 +76,26 @@ G=$GHIDRA_INSTALL_DIR/support/analyzeHeadless
 $G <projdir> <project> -import game.wsc -loader WonderSwanLoader -processor "V30MZ:LE:16:default"
 ```
 
-Auto-analysis runs the emulator in-process (by default 1500 frames with a scripted Start/A input) and
-seeds code discovery from what executed; see the evidence rules in
-[`wonderswan/README.md`](wonderswan/README.md). The extra time depends on the cartridge, the frame
-settings and the computer. It can be turned
-off, or pointed at a saved `WSEmulate` run, under Analysis Options → *WonderSwan Execution Evidence*
-(*Run WSMachine*, *Frames*, *Evidence directory*). When run without execution evidence (static-only
-mode), static-capable phase-2 rules — static bank resolution (`B3`/`B3-STATIC+`/`B3h`, including
-16-bit `OUT 0xC2, AX`), statically bounded jump tables (`J1`/`CT1g-MUL`/`J1-PUSHRET`), calling
-convention (`K1`/`C1`, including `__lsic86_far`), and `DX` hardware port equates (`IO-EQUATE`) —
-still run. A Mesen 2 recording of the cartridge can be
-merged in as well (*Mesen trace directory or CDL file*; see `wonderswan/README.md`).
+Auto-analysis runs the emulator in-process (by default 1500 frames with scripted Start/A input) and
+seeds code discovery from what executed. Runtime depends on the cartridge, frame budget, and
+machine; disable it or point it at a saved `WSEmulate` run under **Analysis Options → WonderSwan
+Execution Evidence** (*Run WSMachine*, *Frames*, *Evidence directory*). You can also merge in a
+Mesen 2 trace or CDL file (*Mesen trace directory or CDL file*; see
+[`wonderswan/README.md`](wonderswan/README.md)).
 
-Run the emulator on an imported program (outputs coverage, traces, RAM, screenshots):
+Even without execution evidence (static-only mode), the static analyzers still run to recover:
+- **Banked calls and jumps** where constant bank-register writes (including 16-bit `OUT 0xC2, AX`
+  and small bank-setter helpers) prove the target bank.
+- **Statically bounded jump and call tables**, including strided pointer records and far
+  push-return dispatch tables (`PUSH`/`RETF`).
+- **Compiler calling conventions** (detecting LSI C-86 functions, including far `__lsic86_far`
+  routines, vs. default assembly conventions).
+- **Hardware port equates** for `DX`-indexed `IN`/`OUT` instructions.
+
+See the wiki's [Analyzers reference](https://jidoughost-tl.github.io/wonderswan-wiki/guides/analyzers)
+for the full list of analyzer rules and rule IDs.
+
+Run the headless emulator on an imported program (outputs coverage, traces, RAM, and screenshots):
 
 ```sh
 $G <projdir> <project> -process game.wsc -noanalysis -readOnly \
@@ -89,8 +103,22 @@ $G <projdir> <project> -process game.wsc -noanalysis -readOnly \
    [savesDir|-] [inputScript|-] [environment|-]
 ```
 
-The optional eighth argument is a comma-separated environment list (`hp=`, `eep=`, `owner=`, `cyc=`,
-`trace=`, `sig=`, `model=`); see [`wonderswan/README.md`](wonderswan/README.md#wsemulate).
+Pass `-` to use the default for any optional positional argument (`stopAt` takes a 20-bit linear
+hex address to halt on). The eighth argument is a comma-separated `key=value` environment list:
+
+| Option | Meaning |
+|---|---|
+| `hp=0\|1` | Headphone adapter connected (default `1`) |
+| `eep=XX` | Blank cartridge EEPROM fill byte in hex (default `FF`) |
+| `owner=NAME[:vol]` | Console owner name and optional volume in internal EEPROM (default blank) |
+| `cyc=0\|1` | Use V30MZ cycle-timed frames, timers, and interrupts instead of `insns/frame` (default `0`) |
+| `trace=FROM[:N]` | Record `trace.tsv` starting at logical step `FROM` for `N` steps (default `1:20000`) |
+| `sig=0\|1` | Write per-frame step/cycle/address checksums to `framesig.tsv` (default `0`) |
+| `model=mono\|color` | Override the console hardware model detected from the cartridge |
+
+See the wiki's [Emulator guide](https://jidoughost-tl.github.io/wonderswan-wiki/guides/emulator)
+and [`wonderswan/README.md`](wonderswan/README.md#wsemulate) for full script usage and output
+formats.
 
 ## Validation
 
@@ -100,7 +128,7 @@ distributed, so they are not part of this repository.
 - **Decoding:** a differential harness (`v30mz/ghidra_scripts/V30MZDecodeDiff.java`) compares every
   opcode/ModRM form, and all code executed by a set of commercial titles, against Ghidra's x86 real
   mode: 0 unexplained differences; undefined-encoding lengths verified against hardware-tested sources.
-- **Semantics:** WSCpuTest "Test All" passes (42 groups in our regression run, 0 failures; flags included, many
+- **Semantics:** WSCpuTest "Test All" passes (48 tests across 6 groups in our regression run, 0 failures; flags included, many
   exhaustive) and the ws-test-suite CPU
   tests (80186 quirks, prefixes, interrupt timing) pass on `WSMachine`.
 - **Emulator:** short, scripted comparisons with Mesen 2 measure overlap in executed addresses over
@@ -122,10 +150,12 @@ distributed, so they are not part of this repository.
   transfers (in cycle-timed mode), the channel-3 sweep and channel-4 noise generator, the 2003-mapper
   RTC (alarm output pin not modelled) and self-flash on flash cartridges (operations complete
   instantly). Not modelled: audible sound output, NMI (low battery), open-bus values.
-- Code in the ROM bank windows is found only where execution reached it (one overlay per observed bank).
-  Code copied to RAM/SRAM and run there has no captured image: executed RAM is bookmarked, not decoded
-  (rule H1), and RAM/SRAM code that analysis decodes anyway is kept as an unresolved hypothesis, tagged
-  `ram-code: unknown, no evidence` (rule H2), rather than resolved or deleted.
+- Code in the ROM bank windows is found only where execution reached it (one overlay per observed bank)
+  or where static bank resolution proves the bank. Code copied to RAM or SRAM and run there has no
+  captured ROM image: executed work RAM is bookmarked rather than decoded, and any RAM/SRAM code
+  that analysis decodes anyway is kept as an unresolved hypothesis tagged
+  `ram-code: unknown, no evidence` instead of being resolved or deleted (see the
+  [Analyzers reference](https://jidoughost-tl.github.io/wonderswan-wiki/guides/analyzers) for rule details).
 - Evidence comes from one scripted input over the first frames of play; code reached only later is found
   by static analysis alone.
 
