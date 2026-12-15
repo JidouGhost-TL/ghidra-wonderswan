@@ -207,6 +207,7 @@ public class WSEvidenceRepairAnalyzer extends AbstractAnalyzer {
             rule("D0", s, program, log, failed, () -> parts.add(applyDsDefault(program, ev, s)));   // before D1: entry evidence overrides it
             rule("D1", s, program, log, failed, () -> s.seedDs());
             rule("D3", s, program, log, failed, () -> parts.add(applyCsDefault(program, s)));
+            if (j != null) rule("D3n", s, program, log, failed, () -> j.applyNearCallCs(monitor));
             WSJumpTables jj = j;
             rule("A1", s, program, log, failed, () -> s.classifyArtefacts(jj != null ? jj.keptTargets : java.util.Set.of()));
             rule("Z1", s, program, log, failed, () -> parts.add(WSFillRuns.apply(program, ev, line -> s.emit("%s", line), monitor)));

@@ -248,6 +248,71 @@ public final class WSJumpTables {
         return b != null && b.isOverlay() && a.getOffset() == b.getEnd().getOffset();
     }
 
+    /** D3n: a near CALL does not change CS. Record only complete bounded
+     * tables whose observed transfers agree on the caller's segment. The
+     * display address and decoder context alone never establish a value. */
+    private final Map<Address, List<Address>> nearHandlers = new LinkedHashMap<>();
+
+    void applyNearCallCs(TaskMonitor monitor) throws Exception {
+        var ctx = p.getProgramContext();
+        var cs = ctx.getRegister("CS");
+        var decode = ctx.getRegister("csval");
+        if (cs == null || decode == null) return;
+        for (var table : nearHandlers.entrySet()) {
+            monitor.checkCancelled();
+            Address site = table.getKey();
+            Integer segment = ev.cs.get(site.getOffset());
+            if (segment == null) continue;
+            var value = java.math.BigInteger.valueOf(segment);
+            if (!value.equals(ctx.getValue(decode, site, false))) continue;
+            var existing = ctx.getValue(cs, site, false);
+            if (existing != null && !existing.equals(value)) continue;
+            int calls = 0;
+            for (WSEvidence.Edge e : ev.edges) {
+                if (e.from() != site.getOffset()) continue;
+                if (!e.kind().equals("call") || e.targetCs() != segment || e.count() <= 0) {
+                    calls = 0;
+                    break;
+                }
+                calls += e.count();
+            }
+            if (calls <= 0) continue;
+            for (Address entry : table.getValue()) {
+                monitor.checkCancelled();
+                if (ev.executed(entry.getOffset()) || !value.equals(ctx.getValue(decode, entry, false))
+                    || ctx.getValue(cs, entry, false) != null) continue;
+                Function f = p.getFunctionManager().getFunctionAt(entry);
+                if (f == null || f.getSymbol().getSource().isHigherPriorityThan(SourceType.ANALYSIS)
+                    || f.getSignatureSource().isHigherPriorityThan(SourceType.ANALYSIS)) continue;
+                if (!soleNearCaller(site, entry)) continue;
+                boolean usesCs = false;
+                for (Instruction i : listing.getInstructions(f.getBody(), true)) {
+                    if (Arrays.asList(i.getInputObjects()).contains(cs)) {
+                        usesCs = true;
+                        break;
+                    }
+                }
+                if (!usesCs) continue;
+                ctx.setValue(cs, entry, entry, value);
+                emit.accept(String.format("{\"rule\":\"D3n\",\"site\":\"%s\",\"entry\":\"%s\",\"cs\":\"%04x\",\"calls\":%d,\"outcome\":\"NEAR_TABLE_ENTRY\"}",
+                    site, entry, segment, calls));
+            }
+        }
+    }
+
+    private boolean soleNearCaller(Address site, Address entry) {
+        Instruction first = listing.getInstructionAt(entry);
+        if (first == null || first.getFallFrom() != null) return false;
+        boolean found = false;
+        for (Reference ref : p.getReferenceManager().getReferencesTo(entry)) {
+            if (!ref.getReferenceType().isFlow()) continue;
+            if (!ref.getFromAddress().equals(site) || ref.getReferenceType() != RefType.COMPUTED_CALL
+                || ref.getSource() != SourceType.ANALYSIS) return false;
+            found = true;
+        }
+        return found;
+    }
+
     /** End of phase 2: quarantined sites that never recovered keep their guessed references deleted
      *  (retained code remains a hypothesis and existing conflicts remain; the deleted
      *  addresses stay in the QUARANTINED line for the post-analysis lock, rule J1m, which also re-deletes any
@@ -988,6 +1053,10 @@ public final class WSJumpTables {
         observedMissing += missing.size();
         recovered++;
         recoveredSites.add(ins.getAddress());
+        if (ins.getMnemonicString().equals("CALL") && ins.getFlowOverride() == FlowOverride.NONE
+            && siteSpace.equals(space) && r.width == 2 && r.tableSegReg.equals("CS")
+            && !r.bound.equals("none") && !obs.isEmpty() && missing.isEmpty() && unresolvedTargets.isEmpty())
+            nearHandlers.put(ins.getAddress(), List.copyOf(kept));
         if (!r.baseAdds.isEmpty()) computedBases++;
         emit.accept(String.format("{\"rule\":\"J1\",\"site\":\"%s\",\"insn\":\"%s\",\"outcome\":\"RECOVERED\",\"shape\":\"%s\",\"index\":\"%s\",\"scaled_by\":\"%s\",\"table\":\"%04x\",\"bound\":\"%s\",\"stop\":\"%s\",\"entries\":%d,\"superseded_refs\":%d,\"slots\":%d,\"empty_slots\":%d,\"observed\":%d,\"base_via\":\"%s\",\"width\":%d,\"ct1\":\"%s\",\"observed_missing_added\":%s}",
             ins.getAddress(), ins, r.shape, r.idx, r.scaledBy, r.table, r.bound.replace("\"", "'"), r.stop, r.targets.size(), superseded, r.slots, r.empty, obs.size(),
@@ -1282,7 +1351,7 @@ public final class WSJumpTables {
         // that recreates the function strips it, and the decompiler's own unbounded table read then
         // follows garbage cross-space. The lock is the union of observed (E3) and recovered (reference)
         // targets in the site's space with code; references are proven here, so none are deleted.
-        int rlocked = 0, rskipped = 0;
+        int rlocked = 0, rskipped = 0, guarded = 0;
         // (quarantined-then-recovered sites are locked here too: the quarantine pass skips them
         // because their references are proven, but the merge may still have stripped the override.)
         for (Address site : recoveredJump) {
@@ -1312,6 +1381,16 @@ public final class WSJumpTables {
                 emit.accept(String.format("{\"rule\":\"J1m\",\"site\":\"%s\",\"outcome\":\"SKIPPED\",\"why\":\"NO_FUNCTION\"}", site));
                 continue;
             }
+            if ((e3 == null || e3.isEmpty()) && guardedFarTail(p, f, ins, cand)) {
+                // Keep the unused pointer visible without inventing a recursive call.
+                for (Reference r : rm.getReferencesFrom(site))
+                    if (r.getReferenceType().isComputed() && r.getToAddress().equals(f.getEntryPoint()))
+                        rm.updateRefType(r, RefType.DATA);
+                ins.setFlowOverride(FlowOverride.CALL_RETURN);
+                guarded++;
+                emit.accept(String.format("{\"rule\":\"J1m\",\"site\":\"%s\",\"outcome\":\"GUARDED_FAR_TAIL\",\"slot_zero_data\":\"%s\",\"refs_deleted\":0}", site, f.getEntryPoint()));
+                continue;
+            }
             try {
                 new JumpTable(site, new ArrayList<>(cases), true, 0).writeOverride(f);
                 rlocked++;
@@ -1321,8 +1400,83 @@ public final class WSJumpTables {
                 emit.accept(String.format("{\"rule\":\"J1m\",\"site\":\"%s\",\"outcome\":\"SKIPPED\",\"why\":\"%s\"}", site, x.getMessage().replace("\"", "'")));
             }
         }
+        if (guarded > 0) pruneStaleOverrides(p, emit, monitor);
         return String.format("J1m jump-table lock: quarantined sites %d, re-derived refs deleted %d, switches locked %d, opaque %d, skipped %d (unresolved+E3 locked %d, opaque %d, skipped %d, recovered locked %d, skipped %d)",
-            quar.size(), cleaned, locked + elocked + rlocked, opaque + eopaque, skipped + eskipped + rskipped, elocked, eopaque, eskipped, rlocked, rskipped);
+            quar.size(), cleaned, locked + elocked + rlocked, opaque + eopaque + guarded, skipped + eskipped + rskipped, elocked, eopaque, eskipped, rlocked, rskipped);
+    }
+
+    /**
+     * A clamped far dispatch can have a self pointer in slot zero even though
+     * zero branches away before the lookup. A dense switch override for the
+     * non-null slots then invents a back edge. Keep the indexed destination
+     * opaque only when every feasible non-null slot enters a different function.
+     */
+    private static boolean guardedFarTail(Program p, Function owner, Instruction jump,
+                                          Set<Address> targets) throws MemoryAccessException {
+        Address site = jump.getAddress();
+        if (!jump.toString().equalsIgnoreCase("JMPF CS:[BX]")
+            || !site.getAddressSpace().equals(p.getAddressFactory().getDefaultAddressSpace())
+            || owner.getSymbol().getSource().isHigherPriorityThan(SourceType.ANALYSIS)
+            || owner.getSignatureSource().isHigherPriorityThan(SourceType.ANALYSIS)) return false;
+
+        // The unsigned upper bound and nonzero selector both branch to scale.
+        // The selector's zero path must jump away without indexing the table.
+        Instruction[] seq = new Instruction[11];
+        seq[10] = jump;
+        var rm = p.getReferenceManager();
+        for (int n = 10; n >= 0; n--) {
+            Instruction i = seq[n];
+            if (i == null || i.getFlowOverride() != FlowOverride.NONE || i.isFallThroughOverridden()
+                || !owner.getBody().contains(i.getMinAddress(), i.getMaxAddress())) return false;
+            if (n == 0) break;
+            if (owner.getEntryPoint().equals(i.getAddress())) return false;
+            seq[n-1] = p.getListing().getInstructionBefore(i.getAddress());
+            if (seq[n-1] == null || !i.getAddress().equals(seq[n-1].getMaxAddress().next())) return false;
+        }
+        String[] op = Arrays.stream(seq).map(i -> i.toString().toUpperCase(Locale.ROOT).replace(" ", ""))
+            .toArray(String[]::new);
+        Address scale = seq[8].getAddress();
+        if (!op[0].matches("MOVBX,0X[0-9A-F]+") || !op[1].startsWith("MOVAX,")
+            || !op[2].equals("CMPAX,BX") || !seq[3].getMnemonicString().equals("JNC")
+            || !op[4].equals("MOVBX,AX") || !isZeroTest(op[5], "AX")
+            || !seq[6].getMnemonicString().equals("JNZ") || !seq[7].getMnemonicString().equals("JMP")
+            || seq[7].getFallThrough() != null || seq[7].getFlowType().isComputed()
+            || !op[8].equals("SHLBX,0X2") || !op[9].matches("ADDBX,0X[0-9A-F]+")) return false;
+        for (int n : new int[]{3,6})
+            if (!Arrays.equals(seq[n].getFlows(), new Address[]{scale})) return false;
+        for (int n = 1; n < seq.length; n++)
+            for (Reference r : rm.getReferencesTo(seq[n].getAddress())) {
+                if (!r.getReferenceType().isFlow()) continue;
+                if (n != 8 || !(r.getFromAddress().equals(seq[3].getAddress())
+                    || r.getFromAddress().equals(seq[6].getAddress()))) return false;
+            }
+        for (Reference r : rm.getReferencesFrom(site))
+            if (r.getReferenceType().isFlow() && r.getSource() != SourceType.ANALYSIS) return false;
+
+        var cs = p.getProgramContext().getValue(p.getRegister("csval"), site, false);
+        if (cs == null) return false;
+        long ip = site.getOffset() - (cs.longValue() << 4);
+        if (seq[0].getScalar(1) == null || seq[9].getScalar(1) == null) return false;
+        int limit = (int) seq[0].getScalar(1).getUnsignedValue();
+        int base = (int) seq[9].getScalar(1).getUnsignedValue();
+        if (ip < 0 || ip > 0xfffd || limit <= 0 || base < 0 || base + 4L * (limit + 1L) > 65536) return false;
+        Address table = site.add(base - ip);
+        var block = p.getMemory().getBlock(table);
+        if (block == null || !block.isInitialized() || block.isWrite()
+            || !block.contains(table.add(limit * 4L + 3))) return false;
+        Set<Address> decoded = new HashSet<>();
+        for (int n = 0; n <= limit; n++) {
+            int ptr = p.getMemory().getInt(table.add(n * 4L));
+            if (n != 0 && ptr == 0) continue;
+            if ((ptr >>> 16) != cs.intValue()) return false;
+            Address target = site.add((ptr & 0xffff) - ip);
+            if (n == 0) {
+                if (!owner.getEntryPoint().equals(target)) return false;
+            } else if (owner.getBody().contains(target) || p.getFunctionManager().getFunctionAt(target) == null
+                || p.getListing().getInstructionAt(target) == null) return false;
+            decoded.add(target);
+        }
+        return decoded.size() > 1 && decoded.equals(targets);
     }
 
     /** Function splits and opaque transfers can invalidate a previously stored switch.

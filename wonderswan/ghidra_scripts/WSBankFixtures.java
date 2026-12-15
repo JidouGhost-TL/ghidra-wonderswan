@@ -301,7 +301,146 @@ public class WSBankFixtures extends GhidraScript {
             DecompInterface d=new DecompInterface();try{d.openProgram(p);check(d.decompileFunction(outside,10,monitor).decompileCompleted(),"native decompiles split owner after cleanup");}finally{d.dispose();}
         } finally {p.endTransaction(tx,true);p.release(this);}
     }
+    // Guarded dispatch tests
+    private void guardedDispatch(String variant) throws Exception {
+        // Clamp the selector to three. Zero loops back without indexing the table.
+        byte[] raw = new byte[65536];
+        byte[] code = HexFormat.of().parseHex("bb0300a120003bc3730a8bd83d00007503e9ecffc1e30281c300022eff2f");
+        if (variant.equals("zero")) code[15] = 0x74;
+        System.arraycopy(code, 0, raw, 0x100, code.length);
+        // Slot zero names the owner, slots one and two are empty, three exits.
+        raw[0x201] = 1; raw[0x203] = 0x40;
+        raw[0x20d] = 3; raw[0x20f] = 0x40; raw[0x300] = (byte)0xcb;
+        if (variant.equals("local")) { raw[0x205] = 1; raw[0x207] = 0x40; }
+        ProgramDB p = program(raw);
+        int tx = p.startTransaction("guarded far dispatch");
+        try {
+            for (int n : new int[]{0,3,6,8,10,12,15,17,20,23,27}) insert(p, at(p,0x100+n));
+            insert(p, at(p,0x300));
+            Address entry = at(p,0x100), site = at(p,0x11b), dest = at(p,0x300);
+            boolean user = variant.equals("user");
+            Function owner = p.getFunctionManager().createFunction(user ? "dispatch" : null, entry,
+                new AddressSet(entry, at(p,0x11d)), user ? SourceType.USER_DEFINED : SourceType.DEFAULT);
+            if (!variant.equals("unknown"))
+                p.getFunctionManager().createFunction(null, dest, new AddressSet(dest), SourceType.DEFAULT);
+            var rm = p.getReferenceManager();
+            for (Address a : List.of(entry, dest))
+                rm.addMemoryReference(site, a, RefType.COMPUTED_JUMP,
+                    variant.equals("protected") && a.equals(entry) ? SourceType.USER_DEFINED : SourceType.ANALYSIS, -1);
+            if (variant.equals("bypass"))
+                rm.addMemoryReference(dest, at(p,0x114), RefType.UNCONDITIONAL_JUMP, SourceType.ANALYSIS, -1);
+            new JumpTable(site, new ArrayList<>(List.of(entry,dest)), true, 0).writeOverride(owner);
+            List<String> evidence = List.of("{\"rule\":\"J1\",\"site\":\"" + site
+                + "\",\"insn\":\"JMPF CS:[BX]\",\"outcome\":\"RECOVERED\"}");
+            var i = p.getListing().getInstructionAt(site);
+            if (variant.equals("observed")) evidence = List.of(evidence.get(0),
+                "{\"rule\":\"E3\",\"site\":\"" + site + "\",\"targets\":[\"" + entry + "\"]}");
+            boolean tail = variant.equals("tail");
+            for (int pass = 0; pass < 2; pass++) {
+                WSJumpTables.lockSwitches(p,evidence,line->{},monitor);
+                check(i.getFlowOverride() == (tail ? FlowOverride.CALL_RETURN : FlowOverride.NONE),
+                    "guarded dispatch classification " + variant);
+                check((storedSwitch(p,owner,site) == null) == tail, "retain live switches " + variant);
+                if (tail) check(Arrays.stream(rm.getReferencesFrom(site)).noneMatch(r ->
+                    r.getToAddress().equals(entry) && r.getReferenceType().isFlow()), "no invented recursive call");
+                for (Address target : List.of(entry, dest))
+                    check(Arrays.stream(rm.getReferencesFrom(site)).anyMatch(r -> r.getToAddress().equals(target)),
+                        "retain dispatch references");
+            }
+            byte[] after = new byte[raw.length];
+            p.getMemory().getBytes(at(p,0),after);
+            check(Arrays.equals(raw,after), "guarded dispatch keeps ROM bytes");
+            if (tail) {
+                var d = new DecompInterface();
+                try {
+                    d.openProgram(p);
+                    check(d.decompileFunction(owner,10,monitor).decompileCompleted(), "native guarded dispatch");
+                } finally { d.dispose(); }
+            }
+        } finally { p.endTransaction(tx,true); p.release(this); }
+    }
+    private void nearCallContext(String variant) throws Exception {
+        byte[] raw = new byte[65536];
+        Arrays.fill(raw, (byte)0xff);
+        // Two near handlers. Only the first one appears in the execution trace.
+        System.arraycopy(HexFormat.of().parseHex("83e3022eff970002c3"), 0, raw, 0x100, 9);
+        System.arraycopy(HexFormat.of().parseHex("20030003"), 0, raw, 0x200, 4);
+        System.arraycopy(HexFormat.of().parseHex("8ccac3"), 0, raw, 0x300, 3);
+        raw[0x320] = (byte)0xc3;
+        ProgramDB p = program(raw);
+        int tx = p.startTransaction("near call segment evidence");
+        try {
+            Address site = at(p,0x103), target = at(p,0x300);
+            for (int n : new int[]{0x100,0x103,0x108,0x300,0x302,0x320}) insert(p,at(p,n));
+            p.getFunctionManager().createFunction(null,at(p,0x100),
+                new AddressSet(at(p,0x100),at(p,0x108)),SourceType.DEFAULT);
+            p.getFunctionManager().createFunction(null,target,new AddressSet(target,at(p,0x302)),SourceType.DEFAULT);
+            var cs = p.getRegister("CS");
+            var ctx = p.getProgramContext();
+            if (variant.equals("preset")) ctx.setValue(cs,target,target,BigInteger.valueOf(0x4010));
+            if (variant.equals("shared")) p.getReferenceManager().addMemoryReference(at(p,0x320),
+                target,RefType.UNCONDITIONAL_CALL,SourceType.USER_DEFINED,-1);
+            WSEvidence ev = new WSEvidence();
+            ev.romFlags = new byte[raw.length];
+            ev.cs.put(site.getOffset(),0x4000);
+            if (!variant.equals("unseen"))
+                ev.edges.add(new WSEvidence.Edge(site.getOffset(),0x40320,0x4000,"call",3));
+            if (variant.equals("alias"))
+                ev.edges.add(new WSEvidence.Edge(site.getOffset(),0x40320,0x4001,"call",1));
+            WSEvidenceAnalyzer.repairEvidence(p,ev,"",monitor);
+            check(Arrays.stream(p.getReferenceManager().getReferencesFrom(site)).anyMatch(r ->
+                r.getReferenceType().isCall() && r.getToAddress().equals(target)), "recovered near handler");
+            BigInteger expected = switch (variant) {
+                case "single" -> BigInteger.valueOf(0x4000);
+                case "preset" -> BigInteger.valueOf(0x4010);
+                default -> null;
+            };
+            check(Objects.equals(ctx.getValue(cs,target,false),expected), "near call context " + variant);
+            check(ctx.getValue(cs,site,false) == null, "no blanket CS default");
+        } finally { p.endTransaction(tx,true); p.release(this); }
+    }
+    private void bankCall(String mode) throws Exception {
+        byte[] raw = new byte[2*65536];
+        Arrays.fill(raw, (byte)0xff);
+        raw[0x69]=(byte)0xcb;
+        ProgramDB p=program(raw);
+        int tx=p.startTransaction("banked call "+mode);
+        try {
+            Address call=at(p,0x100);
+            Address window=((SegmentedAddressSpace)p.getAddressFactory().getDefaultAddressSpace()).getAddress(0x2000,0);
+            p.getMemory().createUninitializedBlock("ROM0_WINDOW",window,65536,false);
+            p.getMemory().setBytes(call,HexFormat.of().parseHex("9a69000020cb"));
+            insert(p,call);
+            Instruction ins=p.getListing().getInstructionAt(call);
+            var rm=p.getReferenceManager();
+            Address old=window.add(0x69);
+            check(rm.getPrimaryReferenceFrom(call,0).getToAddress().equals(old),"raw bank call");
+            if(mode.equals("user")) {
+                rm.delete(rm.getPrimaryReferenceFrom(call,0));
+                var user=rm.addMemoryReference(call,old,RefType.UNCONDITIONAL_CALL,SourceType.USER_DEFINED,0);
+                rm.setPrimary(user,true);
+            }
+            WSEvidence ev=new WSEvidence();
+            ev.romFlags=new byte[raw.length];
+            if(!mode.equals("none"))ev.windowBanks.put(0x20069L,mode.equals("multi")?Set.of(0xfe,0xff):Set.of(0xfe));
+            WSEvidenceAnalyzer.applyEvidence(p,ev,"",monitor);
+            var ref=rm.getReference(call,old,0);
+            check(ref!=null,"original operand retained");
+            boolean resolved=mode.equals("single");
+            Address wanted=resolved?WSRomWindows.view(p,0x2000,0xfe,true,monitor).getStart().add(0x69):old;
+            for(int i=0;i<2;i++){
+                var ops=Arrays.stream(ins.getPcode(true)).filter(o->o.getOpcode()==PcodeOp.CALL).toList();
+                check(ops.size()==1 && ops.get(0).getInput(0).getAddress().equals(wanted),
+                    "effective call "+mode+" expected "+wanted+" got "+ops);
+                check(rm.getReference(call,old,0).isPrimary()!=resolved,"primary operand "+mode);
+                if(i==0)WSEvidenceAnalyzer.applyEvidence(p,ev,"",monitor);
+            }
+        } finally {p.endTransaction(tx,true);p.release(this);}
+    }
     @Override public void run() throws Exception {
+        for (String mode : List.of("none","multi","user","single")) bankCall(mode);
+        for (String mode : List.of("unseen","alias","shared","preset","single")) nearCallContext(mode);
+        for (String mode : List.of("zero","local","bypass","unknown","user","observed","protected","tail")) guardedDispatch(mode);
         banks();unknownPort();alignment(true,false);alignment(false,false);alignment(true,true);operandStart();boundaries();decompilerBoundary();opaqueTable();
         sharedTail(false);sharedTail(true);quarantinedTable(false);quarantinedTable(true);
         cpuSegmentTable();

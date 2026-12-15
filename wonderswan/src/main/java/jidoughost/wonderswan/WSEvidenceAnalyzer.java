@@ -19,6 +19,7 @@ import ghidra.program.model.listing.*;
 import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.pcode.JumpTable;
+import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.disassemble.Disassembler;
 import ghidra.program.model.symbol.*;
 import ghidra.util.exception.CancelledException;
@@ -323,6 +324,7 @@ public class WSEvidenceAnalyzer extends AbstractAnalyzer {
                 boundaries = WSDecodeRepair.boundaries(program, line -> s.emit("%s", line), monitor);
                 functions.apply();
             } while (program.getFunctionManager().getFunctionCount() != previousFunctions);
+            tables.applyNearCallCs(monitor);
             s.emit("{\"rule\":\"import-repair\",\"summary\":\"%s; %s; %s\"}", tables.summary(), functions.summary(),
                 boundaries);
         }
@@ -522,6 +524,47 @@ public class WSEvidenceAnalyzer extends AbstractAnalyzer {
             emit("{\"rule\":\"S1\",\"file\":\"%s\",\"functions\":%d,\"code\":%d,\"not_applied\":%d}", file.getFileName(), s1fn, s1code, s1skip);
         }
 
+        /**
+         * Ghidra consults primary direct calls before a mnemonic CALL_OVERRIDE.
+         * Keep the decoded operand for navigation, but let the unique banked
+         * destination drive p-code. Never demote a user or competing call.
+         */
+        private boolean preferBankedCall(Instruction site, Address window, Address banked) {
+            Reference operand = null;
+            boolean override = false;
+            for (Reference ref : site.getReferencesFrom()) {
+                if (!ref.isPrimary() || !ref.getReferenceType().isCall()) continue;
+                if (ref.getReferenceType() == RefType.CALL_OVERRIDE_UNCONDITIONAL
+                        && ref.getSource() == SourceType.ANALYSIS && ref.getToAddress().equals(banked)
+                        && ref.getOperandIndex() == Reference.MNEMONIC) {
+                    override = true;
+                }
+                else if (operand == null && ref.getSource() == SourceType.DEFAULT
+                        && ref.getReferenceType() == RefType.UNCONDITIONAL_CALL
+                        && ref.getOperandIndex() >= 0 && ref.getToAddress().equals(window)) {
+                    operand = ref;
+                }
+                else return false;
+            }
+            if (!override || operand == null || p.getMemory().getBlock(window).isInitialized()
+                    || p.getListing().getInstructionAt(banked) == null) return false;
+            var refs = p.getReferenceManager();
+            refs.setPrimary(operand, false);
+            if (effectiveCall(site, banked)) return true;
+            refs.setPrimary(operand, true);
+            return false;
+        }
+
+        private static boolean effectiveCall(Instruction site, Address target) {
+            int count = 0;
+            for (PcodeOp op : site.getPcode(true)) {
+                if (op.getOpcode() != PcodeOp.CALL) continue;
+                if (!target.equals(op.getInput(0).getAddress())) return false;
+                count++;
+            }
+            return count == 1;
+        }
+
         /** B3. */
         void resolveWindowFlows() throws Exception {
             Listing listing = p.getListing();
@@ -584,6 +627,8 @@ public class WSEvidenceAnalyzer extends AbstractAnalyzer {
                         p.getReferenceManager().setPrimary(r, true);
                         if (p.getFunctionManager().getFunctionAt(o) == null && listing.getInstructionAt(o) != null)
                             new CreateFunctionCmd(o).applyTo(p, monitor);
+                        if (preferBankedCall(i, f, o))
+                            emit("{\"rule\":\"B3P\",\"site\":\"%s\",\"operand\":\"%s\",\"call\":\"%s\"}", i.getAddress(), f, o);
                         b3++;
                         emit("{\"rule\":\"B3\",\"site\":\"%s\",\"target\":\"%s\",\"outcome\":\"OVERRIDE\",\"kind\":\"call\"}", i.getAddress(), o);
                         continue;
